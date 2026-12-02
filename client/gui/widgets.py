@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QLabel
 
+from client.gui import anim_icons
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
 
 WINDOW_W, WINDOW_H = 440, 780
@@ -135,9 +136,14 @@ def _card() -> QFrame:
     return frame
 
 
-def line_icon(kind: str, color: str = TEXT, size: int = 16) -> QIcon:
-    """Small stroke icons (title bar, tips, tray menu) - the mockup's inline
-    SVGs, redrawn with QPainter on a 16-unit grid."""
+def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) -> QIcon:
+    """Small stroke icons (title bar, tips, tray menu). Kinds with a
+    useanimations animation (client/gui/anim_icons.py) are that icon at
+    `frame` (0 = at rest); the rest are the mockup's inline SVGs, redrawn
+    with QPainter on a 16-unit grid."""
+    animated = anim_icons.render(kind, color, size, frame)
+    if animated is not None:
+        return QIcon(animated)
     pm = QPixmap(size * 2, size * 2)
     pm.setDevicePixelRatio(2)
     pm.fill(Qt.GlobalColor.transparent)
@@ -268,3 +274,11 @@ def line_icon(kind: str, color: str = TEXT, size: int = 16) -> QIcon:
         p.drawLine(QPointF(3.2, 3.2), QPointF(7.4, 3.2))
     p.end()
     return QIcon(pm)
+
+
+def animate_on_hover(button, kind: str, color: str, size: int) -> anim_icons.HoverPlayer:
+    """Give a QPushButton `kind`'s icon, animated once each time the pointer
+    enters it (and still otherwise)."""
+    player = anim_icons.HoverPlayer(button, kind, lambda: button.setIcon(line_icon(kind, color, size, player.frame)))
+    button.setIcon(line_icon(kind, color, size))
+    return player

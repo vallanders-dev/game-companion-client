@@ -140,7 +140,7 @@ UI = {
         "guide_loading": "Carregando a construção…",
         "guide_list_hint": "Clique numa construção ou diga o nome dela com {ask}.",
         # The in-game pane (client/gui/game_pane.py, 2026-11-24).
-        "pane_close": "Fechar", "pane_back": "Voltar pro Ombri (continua guardado)",
+        "pane_close": "Fechar", "pane_back": "Voltar pro Ombri (continua guardado: clique nele pra abrir de novo)",
         "pane_pin": "Fixar esta", "pane_unpin": "Soltar", "pane_pinned_caps": "FIXADA",
         "pane_idea_caps": "IDEIA", "pane_step_caps": "PASSO {n} / {m}", "pane_of": "{n} de {m}",
         "pane_source": "Abrir a página de origem", "pane_by": "por {author}",
@@ -278,7 +278,7 @@ UI = {
         "guide_loading": "Loading the build…",
         "guide_list_hint": "Click a build or say its name with {ask}.",
         # The in-game pane (client/gui/game_pane.py, 2026-11-24).
-        "pane_close": "Close", "pane_back": "Back to the orb (kept for later)",
+        "pane_close": "Close", "pane_back": "Back to Ombri (kept: click it to bring this back)",
         "pane_pin": "Pin this one", "pane_unpin": "Unpin", "pane_pinned_caps": "PINNED",
         "pane_idea_caps": "IDEA", "pane_step_caps": "STEP {n} / {m}", "pane_of": "{n} of {m}",
         "pane_source": "Open the source page", "pane_by": "by {author}",
@@ -418,7 +418,7 @@ UI = {
         "guide_loading": "Cargando la construcción…",
         "guide_list_hint": "Haz clic en una construcción o di su nombre con {ask}.",
         # The in-game pane (client/gui/game_pane.py, 2026-11-24).
-        "pane_close": "Cerrar", "pane_back": "Volver a Ombri (queda guardado)",
+        "pane_close": "Cerrar", "pane_back": "Volver a Ombri (queda guardado: haz clic en él para abrirlo de nuevo)",
         "pane_pin": "Fijar esta", "pane_unpin": "Soltar", "pane_pinned_caps": "FIJADA",
         "pane_idea_caps": "IDEA", "pane_step_caps": "PASO {n} / {m}", "pane_of": "{n} de {m}",
         "pane_source": "Abrir la página de origen", "pane_by": "por {author}",

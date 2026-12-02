@@ -52,7 +52,7 @@ REASONS = ("missing", "rejected", "settings")
 UI = {
     "pt": {
         "title": "Ombri — acesso ao beta",
-        "missing": "Cole abaixo o token de testador que você recebeu e escolha a voz do Ombri. O Ombri é só para maiores de 18 anos.",
+        "missing": "Cole abaixo o token de testador que mandamos por e-mail (assunto: \"Seu acesso à beta do Ombri\") e escolha a voz do Ombri. Não achou? Olhe o spam ou escreva para contato@ombriplay.com. O Ombri é só para maiores de 18 anos.",
         "rejected": "O servidor não aceitou o token salvo. Cole um token válido abaixo.",
         "settings": "Escolha o idioma e a voz do Ombri. Deixe o token em branco pra manter o atual.",
         "language": "Idioma",
@@ -90,7 +90,7 @@ UI = {
     },
     "en": {
         "title": "Ombri — beta access",
-        "missing": "Paste the tester token you received below and choose Ombri's voice. Ombri is only for people aged 18 and over.",
+        "missing": "Paste below the tester token we emailed you (subject: \"Your Ombri beta access\") and choose Ombri's voice. Can't find it? Check spam or write to contato@ombriplay.com. Ombri is only for people aged 18 and over.",
         "rejected": "The server didn't accept the saved token. Paste a valid token below.",
         "settings": "Choose Ombri's language and voice. Leave the token empty to keep the current one.",
         "language": "Language",
@@ -129,7 +129,7 @@ UI = {
     # Spanish: neutral Latin American "tú" (docs/spanish.md §5).
     "es": {
         "title": "Ombri — acceso al beta",
-        "missing": "Pega abajo el token de tester que recibiste y elige la voz de Ombri. Ombri es solo para mayores de 18 años.",
+        "missing": "Pega abajo el token de tester que te enviamos por correo (busca \"Ombri\" en tu bandeja) y elige la voz de Ombri. ¿No lo encuentras? Revisa el spam o escribe a contato@ombriplay.com. Ombri es solo para mayores de 18 años.",
         "rejected": "El servidor no aceptó el token guardado. Pega un token válido abajo.",
         "settings": "Elige el idioma y la voz de Ombri. Deja el token en blanco para mantener el actual.",
         "language": "Idioma",

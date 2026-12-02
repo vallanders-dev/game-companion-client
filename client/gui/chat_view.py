@@ -54,6 +54,8 @@ from PySide6.QtWidgets import (
 from client.gui import hints as hints_mod, indicator, motion
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
 from client.gui.ui_texts import ui
+from client.gui import anim_icons
+from client.gui.build_card import BuildCard
 from client.gui.widgets import ACCENT, CONTROL, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
 MAX_TURNS = 200
@@ -385,18 +387,24 @@ class IconButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(tip)
         self.setObjectName("iconbtn")
+        self._color = TEXT_3
+        self._shown = icon
+        # the icon animates once per hover (client/gui/anim_icons.py)
+        self._player = anim_icons.HoverPlayer(self, icon, lambda: self._set_icon(self._color, self._shown))
         self._set_icon(TEXT_3)
 
     def _set_icon(self, color: str, name: str | None = None) -> None:
-        self.setIcon(line_icon(name or self._icon_name, color, self._icon_size))
+        self._color, self._shown = color, name or self._icon_name
+        self._player.set_kind(self._shown)
+        self.setIcon(line_icon(self._shown, color, self._icon_size, self._player.frame))
         self.setIconSize(QSize(self._icon_size, self._icon_size))
 
     def enterEvent(self, event) -> None:  # noqa: N802
-        self._set_icon(TEXT)
+        self._set_icon(TEXT, self._shown)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        self._set_icon(TEXT_3)
+        self._set_icon(TEXT_3, self._shown)
         super().leaveEvent(event)
 
     def flash_check(self) -> None:
@@ -1463,6 +1471,8 @@ class ChatView(QWidget):
         t.setSpacing(4)
         self.body = QStackedWidget()
         self.empty = EmptyState()
+        # no height floor from the suggestions: the build card takes their room (_card_shown)
+        self.empty.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
         self.body.addWidget(self.empty)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1484,6 +1494,11 @@ class ChatView(QWidget):
         self.new_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_pill.clicked.connect(self._jump_to_new)
         self.new_pill.hide()
+        # the build guide's live card (client/gui/build_card.py, owner 2026-12-01): pinned
+        # between the conversation and the input while a guide or its list is open
+        self.build_card = BuildCard()
+        self.build_card.shown.connect(self._card_shown)
+        t.addWidget(self.build_card)
         self.input = ChatInput()
         self.input.send_requested.connect(self._send)
         self.input.mic_requested.connect(self.mic_requested.emit)
@@ -1502,6 +1517,7 @@ class ChatView(QWidget):
         self.lang = lang
         self.keys = dict(keys)
         self.input.set_language(lang, self.keys)
+        self.build_card.set_language(lang, self.keys)
         self.links.set_language(lang)
         self.empty.set_texts(lang, self.game)
         self.new_pill.setText(f"{ui(lang, 'chat_new_answer')}  ↓")
@@ -1548,6 +1564,15 @@ class ChatView(QWidget):
             self.tabs.bump()
 
     # ---------------------------------------------------------------- turns
+    def _card_shown(self, on: bool) -> None:
+        """The build card takes the room the suggestions had: the conversation
+        (it shrinks and scrolls) shows while it is up; the suggestions come
+        back when it closes on an empty chat."""
+        if on:
+            self._show_list()
+        elif not self.turns:
+            self.body.setCurrentWidget(self.empty)
+
     def _show_list(self) -> None:
         if self.body.currentWidget() is not self.scroll:
             self.body.setCurrentWidget(self.scroll)

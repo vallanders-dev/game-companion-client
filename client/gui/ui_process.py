@@ -387,7 +387,7 @@ class Ui:
         saved_orb = pane_store.load_layout(store_dir / pane_store.LAYOUT_NAME if store_dir else None)["orb"]
         self.overlay = OverlayWindow(theme=DARK_THEME, position=tuple(saved_orb) if saved_orb else None)
         # The in-game pane (client/gui/game_pane.py): grows out of the orb; the
-        # guide it shows is the window's Build pane's (GuideMorph keeps it).
+        # guide it shows is the window's keeper's (build_pane.GuideKeeper).
         self.pane = GamePane(self.overlay, store_dir=store_dir)
         self.notice = Notice()
         self.picker = GamePicker()
@@ -412,14 +412,14 @@ class Ui:
         self.window.chat_toggled.connect(
             lambda on: on and self.window.chat.set_links(links_store.load(self.links_path)))
         self._links_path = None  # None = %APPDATA%/Parca/links.json (a test sets a scratch path)
-        # The Build pane (client/gui/build_pane.py): where it is, so main.py's
+        # The build guide (build_pane.GuideKeeper, the chat's live card): where it is, so main.py's
         # next turn_start.guide says so; its clicks that need the server.
         self.window.guide_state_changed.connect(
             lambda gid, layer, listing: _send(f"guide_state:{gid}:{layer}" + (":list" if listing else "")))
         self.window.guide_open_requested.connect(lambda gid: _send("guide_open:" + gid))
         self.window.guide_list_requested.connect(lambda: _send("guide_list:" + (self.window.game or "")))
-        # One state between the window's Build pane and the in-game pane: the
-        # window's GuideMorph keeps it, the in-game pane follows and asks.
+        # One state between the chat's build card and the in-game pane: the
+        # window's GuideKeeper keeps it, the in-game pane follows and asks.
         self.window.guide_state_changed.connect(self.pane.follow_guide)
         self.pane.guide_step.connect(self.window.guide.step)
         self.pane.guide_close_requested.connect(lambda: self.window.guide.close_guide(False))

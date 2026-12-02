@@ -8,12 +8,13 @@ What is here
   (client/gui/overlay.py: frameless, translucent, topmost, no taskbar entry,
   never activates - WS_EX_NOACTIVATE - click-through with the orb on Scroll
   Lock, the recordings setting, topmost re-asserted every second). Closed, it
-  is hidden and the orb is as always. Opening is the Build pane's own morph
-  (client/gui/build_pane.py: the orb's disc swells, its edge goes liquid, the
-  one shape stretches into the rounded glass; the content fades in once the
-  shape has settled; the reverse on close, ending with one breath before the
-  real orb is shown again) - the same `morph_progress()` timing, `blob_path()`
-  and `paint_glass()`, so both panes move alike. The orb window hides the
+  is hidden and the orb is as always. Opening is a quick scale and fade (owner
+  2026-11-27, picked from four mock-ups): the whole pane, content and all,
+  grows from 94% to full size out of the orb's spot while it fades in,
+  OPEN_MS; closing shrinks it to 96% and fades it out, CLOSE_MS, before the
+  real orb is shown again (`pane_motion()`; the content is drawn from one
+  snapshot while it moves). Flat look (`paint_flat`: one fill, a hairline -
+  owner 2026-11-26). The orb window hides the
   moment the drop forms and comes back where the pane's small orb was.
 - Picture-in-picture, small: 1/20 of the screen area by default (430x242 on
   1920x1080, 16:9), resized from the corner away from the orb between 1/40
@@ -22,9 +23,10 @@ What is here
   PC (client/gui/pane_store.py), nothing else.
 - Two contents, what exists today: the layer guide (`_GuideView`: the same
   `LayerGrid` as the window's Build pane, this layer's materials, the hint)
-  and a plain picture (`_ImageView`: the image the server sent, its title,
+  and a plain picture (`_ImageView`: the image the server sent, filling the
+  whole pane, the header's buttons and title floating on it on solid plates,
   the site and creator, a button to the source page). One state: the guide
-  here is the window's Build pane's - `GuideMorph` keeps it, this pane
+  here is the window's keeper's - `GuideKeeper` keeps it, this pane
   follows (`follow_guide`), and its own buttons ask the keeper (`guide_step`,
   `guide_close_requested`). The pictures come in a `visual` message (PR 3
   sends it; the shape is in the handoff); "pin" keeps one up while they build
@@ -38,7 +40,7 @@ What is here
 - Every picture shown here is also in the chat (`visual_shown` -> a card
   with its thumbnail and source): the pane is a view of the conversation.
 - Motion: client/gui/motion.py `enabled()` and build_pane's reduced motion
-  (both make every move a plain fade); animate only on a change, then stop;
+  (both make every move a plain fade, FADE_MS, at full size); animate only on a change, then stop;
   no timers while idle (the small orb's own timer runs only while it
   listens, thinks or speaks).
 - Contextual hints (client/gui/hints.py, owner 2026-11-24): the first time
@@ -69,20 +71,19 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QStackedWidget, QWidget
+from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QStackedWidget, QWidget
 
 from client.gui import chat_view, hints as hints_mod, indicator, motion, pane_store
 from client.gui import overlay as ov
-from client.gui.build_pane import (ASSETS, CELL_MAX, CLOSE_MS, FADE_MS, FRAME_MS, GLASS, OPEN_MS, LayerGrid,
-                                   RoundButton, _alpha, _mix, _rim, _RippleLayer, blob_path, block_colors, card_order,
-                                   content_opacity, face_opacity, layer_rows, merge_materials, morph_progress,
-                                   paint_glass, reduced_motion)
+from client.gui.build_pane import (ASSETS, CELL_MAX, FADE_MS, FRAME_MS, GLASS, LayerGrid,
+                                   RoundButton, _alpha, _RippleLayer, block_colors, card_order,
+                                   layer_rows, merge_materials,
+                                   reduced_motion)
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
 from client.gui.orb import draw_sphere, state_color
-from client.gui.shadow import BODY
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label
+from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
 DEFAULT_AREA = 1 / 20   # of the screen's area (owner: "we don't want to occupy a large space")
 MIN_AREA = 1 / 40
@@ -96,7 +97,42 @@ ORB_SLOT = 28      # the small live orb's box
 BTN = 26
 GRIP = 18          # the resize corner
 RADIUS = 18        # the glass corners (the window's Build pane uses 24 on a bigger shape)
-GLOW_SCALE = 70.0  # paint_glass's glow scale: a little tighter than the big pane's, the window is small
+# The flat look (owner 2026-11-26: "no gradients on the buttons and the border", minimal): one
+# surface colour, a one-pixel hairline, solid dark plates for what sits on a picture. No glow,
+# no sheen, no neon rim on this pane (the window's Build pane keeps paint_glass).
+SURFACE = GLASS
+HAIRLINE = "#FFFFFF"
+HAIRLINE_A = 0.12
+PLATE = "#0B0D12"
+PLATE_A = 0.72
+PLATE_HOVER = "#262A33"
+PLATE_R = 8        # a plate's corners (the text plates; the buttons are circles)
+PLATE_PAD = 8      # the text's inset inside its plate
+# The open / close (owner 2026-11-27: "quick scale and fade", the in-app mock-up's option 2)
+OPEN_MS = 180
+CLOSE_MS = 120
+OPEN_FROM = 0.94   # the scale an open starts at
+CLOSE_TO = 0.96    # the scale a close ends at
+
+
+def pane_motion(phase: str, ms: float, reduced: bool = False) -> tuple[float, float]:
+    """(scale, opacity) of the whole pane `ms` into `phase`, about the orb's
+    spot. Open: ease-out from OPEN_FROM and transparent; close: ease-in to
+    CLOSE_TO and transparent. Reduced motion: a plain fade at full size."""
+    if phase == "open":
+        return 1.0, 1.0
+    if phase == "closed":
+        return 1.0, 0.0
+    if reduced:
+        u = _clamp(ms / FADE_MS)
+        return 1.0, (u if phase == "opening" else 1.0 - u)
+    if phase == "opening":
+        u = _clamp(ms / OPEN_MS)
+        e = 1.0 - (1.0 - u) ** 3  # ease-out: fast start, soft landing
+        return OPEN_FROM + (1.0 - OPEN_FROM) * e, e
+    u = _clamp(ms / CLOSE_MS)
+    e = u * u  # ease-in: leaves gently, gone fast
+    return 1.0 - (1.0 - CLOSE_TO) * e, 1.0 - e
 QUERY_MAX = 120
 STYLE_MAX = 8
 MAX_ITEMS = 12
@@ -284,7 +320,92 @@ class _MaterialList(QWidget):
         p.end()
 
 
-class _PinButton(RoundButton):
+class PaneButton(RoundButton):
+    """RoundButton, flat: a solid dark disc and the stroke icon - no rim, no
+    gradient. Solid so it reads on any picture under it."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        on = self.isEnabled()
+        p.setOpacity(1.0 if on else 0.45)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(PLATE_HOVER) if (self._hover and on) else _alpha(PLATE, PLATE_A))
+        p.drawEllipse(rect)
+        p.setOpacity(1.0 if on else 0.35)
+        n = round(rect.width() * 0.46)
+        pix = line_icon(self._icon, TEXT, n, self._player.frame).pixmap(n, n)
+        p.drawPixmap(QPointF(rect.center().x() - n / 2, rect.center().y() - n / 2), pix)
+        p.end()
+
+
+def paint_flat(p: QPainter, path: QPainterPath, fill: QColor, opacity: float) -> None:
+    """The pane's surface, flat: one fill and a one-pixel hairline (the morph
+    moves this same shape; no glow, no gradient)."""
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setOpacity(_clamp(opacity))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(fill)
+    p.drawPath(path)
+    p.setPen(QPen(_alpha(HAIRLINE, HAIRLINE_A), 1.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.setOpacity(1.0)
+
+
+def paint_grip(p: QPainter, g: QRect, flip: bool, on_picture: bool = False) -> None:
+    """The resize corner: three short flat strokes (on a picture, each over a
+    solid dark stroke so it reads on a bright one)."""
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setOpacity(1.0)
+    pens = [QPen(_alpha(PLATE, PLATE_A), 3.2), QPen(_alpha(TEXT, 0.9), 1.2)] if on_picture else [QPen(_alpha(TEXT, 0.55), 1.2)]
+    for pen in pens:
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        for i in (5, 9, 13):
+            if flip:
+                p.drawLine(QPointF(g.left() + 4, g.bottom() - i), QPointF(g.left() + i, g.bottom() - 4))
+            else:
+                p.drawLine(QPointF(g.right() - i, g.bottom() - 4), QPointF(g.right() - 4, g.bottom() - i))
+
+
+def _clamp(v: float) -> float:
+    return max(0.0, min(1.0, v))
+
+
+def paint_plate(p: QPainter, rect: QRectF) -> None:
+    """A solid dark plate behind text that sits on a picture."""
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(_alpha(PLATE, PLATE_A))
+    p.drawRoundedRect(rect, PLATE_R, PLATE_R)
+
+
+class _Titles(QWidget):
+    """The header's caps + title. Over a picture (`plate` on) a solid plate
+    sits behind just the text, on the orb's side."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.plate = False
+        self.right = False
+        self.caps: QLabel | None = None
+        self.title: QLabel | None = None
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self.plate or self.caps is None or self.title is None:
+            return
+        text_w = max(self.caps.fontMetrics().horizontalAdvance(self.caps.text()),
+                     self.title.fontMetrics().horizontalAdvance(self.title.text()))
+        w = min(self.width(), text_w + 2 * PLATE_PAD + 2)
+        x = self.width() - w if self.right else 0
+        p = QPainter(self)
+        paint_plate(p, QRectF(x, 0, w, self.height()))
+        p.end()
+
+
+class _PinButton(PaneButton):
     """The pin, with a lit dot while the picture is pinned."""
 
     def __init__(self) -> None:
@@ -323,6 +444,28 @@ def paint_fitted(p: QPainter, image: QImage, box: QRect, cache: list, radius: in
     p.setPen(QPen(_alpha("#FFFFFF", 0.10), 1.0))
     p.setBrush(Qt.BrushStyle.NoBrush)
     p.drawRoundedRect(QRectF(target).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+
+
+def paint_cover(p: QPainter, image: QImage, box: QRect, cache: list, radius: float) -> None:
+    """The picture filling all of `box` (cropped to its shape, centred),
+    clipped to the box's rounded corners, a flat hairline over its edge.
+    `cache` as paint_fitted's."""
+    if cache[0] is None or cache[1] != box.size():
+        cache[0] = QPixmap.fromImage(image.scaled(box.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                                  Qt.TransformationMode.SmoothTransformation))
+        cache[1] = box.size()
+    pm = cache[0]
+    src = QRect((pm.width() - box.width()) // 2, (pm.height() - box.height()) // 2, box.width(), box.height())
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(box), radius, radius)
+    p.setClipPath(path)
+    p.drawPixmap(box, pm, src)
+    p.setClipping(False)
+    p.setPen(QPen(_alpha(HAIRLINE, HAIRLINE_A), 1.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
 
 class _ShotBox(QWidget):
@@ -439,24 +582,28 @@ class _GuideView(QWidget):
 # The picture content
 # --------------------------------------------------------------------------- #
 class _ImageView(QWidget):
-    """The picture, fitted and rounded, with the credit under it (the site
-    and the creator) and a button to the source page. The player's browser
-    opens only on that click (chat_view.open_url, the same door as a card)."""
+    """The picture, filling the whole pane edge to edge (owner 2026-11-26),
+    with the credit on a plate at the bottom (the site and the creator) and a
+    button to the source page. The player's browser opens only on that click
+    (chat_view.open_url, the same door as a card). The pane lays this view
+    over all of its glass; the header floats on top."""
 
-    CREDIT_H = 20
+    CREDIT_H = 22
 
     def __init__(self) -> None:
         super().__init__()
         self.image = QImage()
         self._cache: list = [None, QSize()]  # the scaled pixmap and the size it was made for
         self.url = ""
-        self.credit = _label(size=11, color=TEXT_2)
+        self.credit = _label(size=11, color=TEXT)
         self.credit.setParent(self)
-        self.link = RoundButton("link", 22)
+        self.link = PaneButton("link", BTN)
         self.link.setParent(self)
         self.link.clicked.connect(self._open_source)
         self.link.hide()
         self._credit_text = ""
+        self.grip: QRect | None = None
+        self.grip_left = False
 
     def set_item(self, item: dict, image: QImage, lang: str) -> None:
         self.image = image
@@ -480,14 +627,30 @@ class _ImageView(QWidget):
             print(f"[pane] não consegui abrir {self.url!r}: {exc}", flush=True)
 
     def picture_rect(self) -> QRect:
-        return QRect(0, 0, self.width(), max(10, self.height() - self.CREDIT_H - 4))
+        return self.rect()
+
+    def _plate_rect(self) -> QRectF:
+        w = self.credit.fontMetrics().horizontalAdvance(self.credit.text()) + 2 * PLATE_PAD + 2
+        g = self.credit.geometry()
+        return QRectF(g.x() - PLATE_PAD, g.y(), min(w, g.width() + 2 * PLATE_PAD), g.height())
+
+    def set_grip(self, grip: QRect | None, left: bool) -> None:
+        """The pane's resize corner, in this view's coordinates (None: none
+        shown); `left` when it is the bottom-left one. The credit and the
+        source button keep clear of it."""
+        self.grip, self.grip_left = grip, left
+        self._place()
+        self.update()
 
     def _place(self) -> None:
-        y = self.height() - self.CREDIT_H
-        link_w = 22 + 6 if self.link.isVisible() or self.url else 0
-        self.credit.setGeometry(2, y, max(20, self.width() - link_w - 4), self.CREDIT_H)
+        clear = GRIP + 6 if self.grip is not None else 0
+        left = PAD + (clear if self.grip_left else 0)
+        right = self.width() - PAD - (0 if self.grip_left else clear)
+        y = self.height() - PAD - BTN + (BTN - self.CREDIT_H) // 2
+        link_w = BTN + 6 if self.link.isVisible() or self.url else 0
+        self.credit.setGeometry(left + PLATE_PAD, y, max(20, right - left - 2 * PLATE_PAD - link_w), self.CREDIT_H)
         _elide(self.credit, self._credit_text)
-        self.link.move(self.width() - 22, y - 1)
+        self.link.move(right - BTN, self.height() - PAD - BTN)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         self._place()
@@ -497,7 +660,11 @@ class _ImageView(QWidget):
         if self.image.isNull():
             return
         p = QPainter(self)
-        paint_fitted(p, self.image, self.picture_rect(), self._cache)
+        paint_cover(p, self.image, self.picture_rect(), self._cache, RADIUS)
+        if self.credit.text():
+            paint_plate(p, self._plate_rect())
+        if self.grip is not None:
+            paint_grip(p, self.grip, self.grip_left, on_picture=True)
         p.end()
 
 
@@ -510,7 +677,7 @@ class GamePane(QWidget):
     player's %APPDATA%/Parca; a test gives a scratch folder)."""
 
     state_changed = Signal(dict)            # what the next turn_start.visual should say (ui_process -> main.py)
-    guide_step = Signal(int)                # back / next clicked here: the window's GuideMorph (the keeper) moves
+    guide_step = Signal(int)                # back / next clicked here: the window's GuideKeeper (the keeper) moves
     guide_close_requested = Signal()        # the X on a guide: the keeper closes it everywhere
     visual_shown = Signal(dict, object)     # (item meta, QImage): the chat mirrors it
     hidden_by_fullscreen = Signal()         # opened under exclusive fullscreen: say so (once per run)
@@ -528,14 +695,13 @@ class GamePane(QWidget):
         self._t0 = 0.0
         self._clock = time.monotonic()
         self._origin = QPointF(0, 0)  # the morph's orb centre, window coordinates
-        self._radius = 16.0
         self._pane_size = QSize(430, 242)
         self._size_loaded = False
         self._native_setup_done = False
         self._click_through = False
         self._drag: tuple[str, QPoint, QRect] | None = None  # (mode, press pos, geometry at press)
         self._pending_show_after_close = False
-        # the guide (a mirror of the window's GuideMorph: it keeps the state)
+        # the guide (a mirror of the window's GuideKeeper: it keeps the state)
         self.guide_id: str | None = None
         self.guide_name = ""
         self.guide_layer = 0
@@ -557,6 +723,9 @@ class GamePane(QWidget):
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        # never active (the game keeps focus), and Qt shows tooltips only on an active window
+        # unless told: without this the buttons' tooltips never appeared (live check 2026-11-26)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
 
@@ -564,10 +733,7 @@ class GamePane(QWidget):
         self.body = QWidget(self)
         self.body.setStyleSheet(f'font-family: "{BODY_FAMILY}"; color: {TEXT}; background: transparent;')
         self.body.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._fade = QGraphicsOpacityEffect(self.body)
-        self._fade.setOpacity(1.0)
-        self._fade.setEnabled(False)
-        self.body.setGraphicsEffect(self._fade)
+        self._snap: QPixmap | None = None  # the content while the pane moves (one grab, drawn scaled)
         self.header = QWidget(self.body)
         self.small_orb = CalmOrb()
         self.caps = _label(size=10, weight=700, color=TEXT_3)
@@ -575,11 +741,11 @@ class GamePane(QWidget):
         self.title = _label(size=13, weight=600)
         self.number = QLabel()
         self.number.setTextFormat(Qt.TextFormat.RichText)
-        self.btn_prev = RoundButton("chevron_left", BTN)
-        self.btn_next = RoundButton("chevron_right", BTN)
+        self.btn_prev = PaneButton("chevron_left", BTN)
+        self.btn_next = PaneButton("chevron_right", BTN)
         self.btn_pin = _PinButton()
-        self.btn_fold = RoundButton("collapse", BTN)
-        self.btn_close = RoundButton("close", BTN)
+        self.btn_fold = PaneButton("collapse", BTN)
+        self.btn_close = PaneButton("close", BTN)
         self.btn_prev.clicked.connect(lambda: self._nav(-1))
         self.btn_next.clicked.connect(lambda: self._nav(1))
         # (clicked carries `checked`; it must not land in the slots' `emit`)
@@ -590,7 +756,7 @@ class GamePane(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(self.small_orb, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.titles = QWidget(self.header)
+        self.titles = _Titles(self.header)
         self.titles.setMinimumWidth(40)
         row.addWidget(self.titles, 1)
         row.addWidget(self.number, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -609,6 +775,7 @@ class GamePane(QWidget):
         self.row = row
         self.caps.setParent(self.titles)
         self.title.setParent(self.titles)
+        self.titles.caps, self.titles.title = self.caps, self.title
         self.pages = QStackedWidget(self.body)
         self.pages.setStyleSheet("background: transparent;")
         self.guide_view = _GuideView()
@@ -622,7 +789,7 @@ class GamePane(QWidget):
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._tick)
         self._topmost = QTimer(self)
-        self._topmost.timeout.connect(lambda: ov.reassert_topmost(self))
+        self._topmost.timeout.connect(self._reassert_topmost)
         self.orb.moved.connect(self._orb_moved)
         self._texts()
         self.hide()
@@ -682,6 +849,15 @@ class GamePane(QWidget):
         self.btn_pin.lit = self.pinned is not None
         self.btn_pin.update()
 
+    def _reassert_topmost(self) -> None:
+        """Back on top every second - except while the cursor is on the pane: the
+        player is pointing at it (the game is not covering it), and a reassert put
+        the pane back over its own buttons' tooltips within a second (live check
+        2026-11-26)."""
+        if self.frameGeometry().contains(QCursor.pos()):
+            return
+        ov.reassert_topmost(self)
+
     def set_state(self, state: str) -> None:
         self.small_orb.set_state(state)
 
@@ -720,10 +896,10 @@ class GamePane(QWidget):
     def _emit_state(self) -> None:
         self.state_changed.emit(self.state())
 
-    # ---- the guide (the window's GuideMorph keeps it; this follows) ---------
+    # ---- the guide (the window's GuideKeeper keeps it; this follows) ---------
     def guide_message(self, msg: dict) -> None:
         """Every `guide` message main.py sends the UI, before the window's
-        GuideMorph gets it: `open` brings the build here, `layer` moves it,
+        GuideKeeper gets it: `open` brings the build here, `layer` moves it,
         `close` closes it; `list` and `error` are the window's (nothing to
         click in game). `step` is the keeper's (it answers with its state)."""
         action = str(msg.get("action") or "")
@@ -1070,7 +1246,6 @@ class GamePane(QWidget):
         self._load_size()
         screen = self._screen_rect()
         anchor = self.orb.orb_centre_global()
-        self._radius = float(self.orb.orb_radius())
         self.side = "right" if anchor.x() > screen.center().x() else "left"
         w, h = self._pane_size.width(), self._pane_size.height()
         slot = self._slot_centre(w, self.side)
@@ -1106,14 +1281,25 @@ class GamePane(QWidget):
         inner = QRect(PAD, PAD, pane.width() - 2 * PAD, pane.height() - 2 * PAD)
         self.header.setGeometry(inner.x(), inner.y(), inner.width(), HEADER_H)
         self.row.activate()
-        tw, th = self.titles.width(), self.titles.height()
-        self.caps.setGeometry(0, 1, tw, 14)
-        self.title.setGeometry(0, 15, tw, max(10, th - 15))
+        on_picture = self.kind == "image"
+        self.titles.plate, self.titles.right = on_picture, self.side == "right"
+        inset = PLATE_PAD if on_picture else 0
+        tw, th = self.titles.width() - 2 * inset, self.titles.height()
+        self.caps.setGeometry(inset, 2 if on_picture else 1, tw, 14)
+        self.title.setGeometry(inset, 16 if on_picture else 15, tw, max(10, th - (18 if on_picture else 15)))
         self._fit_caps()
         _elide(self.title, self.guide_name if self.kind == "guide" else
                (self.current_item() or {}).get("title", ""))
-        self.pages.setGeometry(inner.x(), inner.y() + HEADER_H + 4, inner.width(), max(10, inner.height() - HEADER_H - 4))
+        if on_picture:  # the picture under everything, edge to edge; the header floats on it
+            self.pages.setGeometry(self.body.rect())
+        else:
+            self.pages.setGeometry(inner.x(), inner.y() + HEADER_H + 4, inner.width(), max(10, inner.height() - HEADER_H - 4))
+        grip = self.grip_rect().translated(-pane.x(), -pane.y())
+        self.image_view.set_grip(grip if on_picture and not self._click_through else None, self.side == "right")
+        self.header.raise_()
+        self.titles.update()
         self.ripple.setGeometry(self.body.rect())
+        self.ripple.raise_()
 
     def slot_centre_global(self) -> QPoint:
         """Where the small orb is on screen: the orb comes back there after a close."""
@@ -1140,7 +1326,7 @@ class GamePane(QWidget):
             self._timer.stop()
         self._place_window()
         self.body.hide()
-        self.orb.hide()  # its body is drawn here, melting into the drop
+        self.orb.hide()  # the pane takes the orb's spot (its small orb is where the orb was)
         self._start("opening", animate)
         if not _told_fullscreen and fullscreen_exclusive():
             _told_fullscreen = True
@@ -1158,16 +1344,19 @@ class GamePane(QWidget):
         if not animate:
             self._finish()
             return
+        # the content as it is now, drawn scaled while the pane moves (widgets cannot scale)
+        self._place_content()
+        self._snap = self.body.grab()
+        self.body.hide()
         self.show()
         self._timer.start(FRAME_MS)
         self._tick()
 
     def _finish(self) -> None:
         self._timer.stop()
+        self._snap = None
         if self.phase == "opening":
             self.phase = "open"
-            self._fade.setEnabled(False)
-            self._fade.setOpacity(1.0)
             self.show()
             self._place_content()
             self.body.show()
@@ -1190,76 +1379,42 @@ class GamePane(QWidget):
             self._timer.stop()
             return
         length = FADE_MS if _reduced() else (OPEN_MS if self.phase == "opening" else CLOSE_MS)
-        ms = (time.monotonic() - self._t0) * 1000
-        if ms >= length:
+        if (time.monotonic() - self._t0) * 1000 >= length:
             self._finish()
             return
-        a = content_opacity(self.phase, ms, _reduced())
-        if a > 0.0:
-            if not self.body.isVisible():
-                self._place_content()
-                self.body.show()
-            self._fade.setEnabled(True)
-            self._fade.setOpacity(a)
-        else:
-            self.body.hide()
         self.update()
 
-    def shape_progress(self) -> tuple[float, float, float, float]:
-        return morph_progress(self.phase, (time.monotonic() - self._t0) * 1000, _reduced())
+    def motion_progress(self) -> tuple[float, float]:
+        """(scale, opacity) of the pane now (pane_motion)."""
+        return pane_motion(self.phase, (time.monotonic() - self._t0) * 1000, _reduced())
 
     def paintEvent(self, event) -> None:  # noqa: N802
         if self.phase == "closed":
             return
-        e, swell, wobble, opacity = self.shape_progress()
-        t = time.monotonic() - self._clock
+        scale, opacity = self.motion_progress()
         pane = self.pane_rect()
-        r = self._radius
-        if e < 0.0:  # the breath at the end of a close
-            scale = 1.0 - e * 2.5
-            path = QPainterPath()
-            path.addEllipse(self._origin, r * scale, r * scale)
-            e = 0.0
-        else:
-            path = blob_path(self._origin, r, r, pane, RADIUS, e, wobble, t, swell)
         p = QPainter(self)
-        p.setOpacity(opacity)
-        bright = 0.55 + 0.35 * math.sin(math.pi * e) if e < 1.0 else 0.55
-        paint_glass(p, path, bright, _mix(BODY, GLASS, e), s=GLOW_SCALE)
-        if self._click_through and e >= 1.0:
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if scale != 1.0:  # about the orb's spot: the pane grows out of it and goes back into it
+            p.translate(self._origin)
+            p.scale(scale, scale)
+            p.translate(-self._origin)
+        path = QPainterPath()
+        path.addRoundedRect(pane, RADIUS, RADIUS)
+        paint_flat(p, path, QColor(SURFACE), opacity)
+        if self._snap is not None:
+            p.setOpacity(_clamp(opacity))
+            p.drawPixmap(pane.topLeft(), self._snap)
+            p.setOpacity(1.0)
+        if self._click_through and self.phase == "open":
             # the orb's click-through cue, on the glass: a thin ring of its own colour
             ring = QColor(state_color("falando"))
             ring.setAlphaF(0.45)
-            p.setOpacity(opacity)
             p.setPen(QPen(ring, 1.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(pane.adjusted(-3, -3, 3, 3), RADIUS + 3, RADIUS + 3)
-        face = face_opacity(self.phase, (time.monotonic() - self._t0) * 1000, _reduced())
-        if face > 0.0 and indicator.custom():
-            # the in-game orb's own disc, melting into the drop (or back): one shape, no cut
-            box = r / 0.36
-            side = int(box * 1.8)
-            dpr = self.devicePixelRatioF()
-            layer = QImage(int(side * dpr), int(side * dpr), QImage.Format.Format_ARGB32_Premultiplied)
-            layer.setDevicePixelRatio(dpr)
-            layer.fill(0)
-            q = QPainter(layer)
-            q.setRenderHint(QPainter.RenderHint.Antialiasing)
-            indicator.draw(q, QPointF(side / 2, side / 2), box, self.small_orb.state, t, calm=True)
-            q.end()
-            p.setOpacity(opacity * face)
-            p.drawImage(QPointF(self._origin.x() - side / 2, self._origin.y() - side / 2), layer)
-        if self.phase == "open" and not self._click_through:
-            # the resize corner: three short strokes
-            g = self.grip_rect()
-            p.setOpacity(0.5)
-            p.setPen(QPen(_rim(QRectF(g)), 1.2))
-            flip = self.side == "right"
-            for i in (5, 9, 13):
-                if flip:
-                    p.drawLine(QPointF(g.left() + 2, g.bottom() - i), QPointF(g.left() + i, g.bottom() - 2))
-                else:
-                    p.drawLine(QPointF(g.right() - i, g.bottom() - 2), QPointF(g.right() - 2, g.bottom() - i))
+        if self.phase == "open" and not self._click_through and self.kind != "image":
+            paint_grip(p, self.grip_rect(), self.side == "right")  # over a picture, the picture's view draws it
         p.end()
 
     # ---- native window behaviour (the orb's) ----------------------------------------

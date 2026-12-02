@@ -18,12 +18,11 @@ Ombri" button; it widens the same window to the right and the chat
 buttons, each with a "Voltar". The stack's pages: 0 waiting, 1 status,
 2 notes, 3 settings.
 
-Since 2026-11-22 (the Minecraft build guide, server/build_guide.py) the
-Ombri view also carries the Build pane (client/gui/build_pane.py): not a
-page - an overlay over the stack on which the orb morphs into the pane when
-a guide opens ("quero construir uma casa", the "Construir" button) and back
-when it closes. The pane keeps the guide's state in memory; the window
-re-emits it (`guide_state_changed`) for main.py's next turn_start.
+The Minecraft build guide (server/build_guide.py): since 2026-12-01 (owner)
+this window shows NO pane - the guide is a live card pinned in the chat
+(client/gui/build_card.py), and a guide or its list opening opens the chat.
+`self.guide` is the state's keeper (build_pane.GuideKeeper, in memory); the
+window re-emits it (`guide_state_changed`) for main.py's next turn_start.
 
 Contextual hints (client/gui/hints.py, 2026-11-25): the window owns the
 shared `coach` (one hints.json with the in-game pane) and lends it to the
@@ -46,7 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from client.gui import hints as hints_mod, indicator, motion, pane_store
-from client.gui.build_pane import GuideMorph
+from client.gui.build_pane import GuideKeeper
 from client.gui.chat_view import CHAT_W, ChatView
 from client.gui.fonts import HEADING_FAMILY, ensure_fonts_loaded
 from client.gui.orb import HALO_STATES, breathing_scale, draw_sphere, draw_thinking_halo, sphere_image, state_color
@@ -58,7 +57,7 @@ from client.gui.speaking import make_design
 from client.gui.ui_texts import UI, questions, ui
 from client.gui.widgets import (  # noqa: F401 - the palette and helpers lived here until 2026-11-21; still exported
     ACCENT, BAR, BG, CARD, CHIP_TEXT, CONTROL, OK_GREEN, QSS, RADIUS, TEXT, TEXT_2, TEXT_3, WARN_AMBER, WINDOW_H,
-    WINDOW_W, _card, _label, line_icon,
+    WINDOW_W, _card, _label, animate_on_hover, line_icon,
 )
 
 
@@ -173,7 +172,7 @@ class TitleBar(QWidget):
         b = QPushButton()
         b.setObjectName("winbtn")
         b.setFixedSize(40, 32)
-        b.setIcon(line_icon(icon, TEXT_2, 14))
+        animate_on_hover(b, icon, TEXT_2, 14)
         b.setIconSize(QSize(14, 14))
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.clicked.connect(self.hide_requested.emit)
@@ -380,12 +379,13 @@ class MainWindow(QWidget):
         self.chat.close_requested.connect(self.close_chat)
         self.chat_clip = _ChatClip(self.chat)
         body.addWidget(self.chat_clip, 1)
-        # The Build pane: an overlay the size of the stack, over the Ombri view only.
-        self.guide = GuideMorph(root, OrbWidget(56, 26))
+        # The build guide's state (owner 2026-12-01: no pane in this window - the
+        # guide is a live card in the chat, client/gui/build_card.py).
+        self.guide = GuideKeeper(self)
         self.guide.state_changed.connect(self.guide_state_changed.emit)
         self.guide.open_requested.connect(self.guide_open_requested.emit)
-        self.guide.phase_changed.connect(lambda _phase: self._refresh())
-        self.stack.installEventFilter(self)  # keep the overlay on the stack's geometry
+        self.chat.build_card.follow(self.guide)
+        self.stack.installEventFilter(self)  # keep the brewing strip on the stack's geometry
         # The brewing strip (client/gui/recipe_strip.py): a small glass row over the
         # key tiles of the Ombri view, for ~12 s after a potion recipe question.
         self.recipe = RecipeOverlay(root)
@@ -485,7 +485,7 @@ class MainWindow(QWidget):
         self.w_chat.setObjectName("primary")
         self.w_chat.setFixedHeight(44)
         self.w_chat.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.w_chat.setIcon(line_icon("chat", "#14161C"))
+        animate_on_hover(self.w_chat, "chat", "#14161C", 16)
         self.w_chat.clicked.connect(self.toggle_chat)
         col.addWidget(self.w_chat, 0, Qt.AlignmentFlag.AlignHCenter)
         col.addSpacing(8)
@@ -578,7 +578,7 @@ class MainWindow(QWidget):
         self.s_chat.setObjectName("primary")
         self.s_chat.setFixedHeight(42)
         self.s_chat.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.s_chat.setIcon(line_icon("chat", "#14161C"))
+        animate_on_hover(self.s_chat, "chat", "#14161C", 16)
         self.s_chat.clicked.connect(self.toggle_chat)
         col.addWidget(self.s_chat)
 
@@ -586,7 +586,7 @@ class MainWindow(QWidget):
         self.s_notes.setObjectName("btn")
         self.s_notes.setFixedHeight(40)
         self.s_notes.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.s_notes.setIcon(line_icon("note", TEXT))
+        animate_on_hover(self.s_notes, "note", TEXT, 16)
         self.s_notes.clicked.connect(self.open_notes)
         self.s_notes.hide()  # until the server says it has the notes endpoints
         # Notes and Build share one row: with the chat button, three stacked rows
@@ -601,7 +601,7 @@ class MainWindow(QWidget):
         self.s_build.setObjectName("btn")
         self.s_build.setFixedHeight(40)
         self.s_build.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.s_build.setIcon(line_icon("cube", TEXT))
+        animate_on_hover(self.s_build, "cube", TEXT, 16)
         self.s_build.clicked.connect(self.guide_list_requested.emit)
         self.s_build.hide()  # until the server says it has the build guide
         extras.addWidget(self.s_build, 1)
@@ -790,13 +790,7 @@ class MainWindow(QWidget):
             self.view = "ombri"
         index = {"notes": 2, "settings": 3}.get(self.view, 1 if self.game else 0)
         self.stack.setCurrentIndex(index)
-        self.guide.small_orb.set_state(self.state)
         self.guide.set_game(self.game)
-        self.guide.setVisible(self.view == "ombri" and self.guide.active)
-        if self.guide.isVisible():
-            self.guide.raise_()
-        for orb in (self.s_orb, self.w_orb):
-            orb.setVisible(not self.guide.active)  # the drop took its place
         # the strip shows on the Ombri view only (its clock runs on either way); the
         # key tiles under it step aside meanwhile, their room kept
         self.recipe.setVisible(self.view == "ombri" and index == 1 and self.recipe.active)
@@ -900,7 +894,6 @@ class MainWindow(QWidget):
     def set_voice_level(self, level: float) -> None:
         self.s_orb.feed_voice(level)
         self.w_orb.feed_voice(level)
-        self.guide.small_orb.feed_voice(level)
         self.chat.set_voice_level(level)
 
     def set_usage(self, count: int, cap: int) -> None:
@@ -912,7 +905,6 @@ class MainWindow(QWidget):
         self.voice_label = voice_label
         self.keys = {"ask": keys.get("ask", "F8"), "note": keys.get("note", "F6"), "pad": keys.get("pad")}
         self.chat.set_language(self.lang, self.keys)
-        self.guide.set_language(self.lang, self.keys)
         self._rebuild_keys()
         self._refresh()
 
@@ -997,27 +989,19 @@ class MainWindow(QWidget):
         self.view = "settings"
         self._refresh()
 
-    # ------------------------------------------------------------------ the Build pane
-    def _orb_origin(self) -> tuple[QPointF, float, float]:
-        """The visible orb's body in the overlay's coordinates: where the drop starts."""
-        orb = self.s_orb if self.stack.currentIndex() == 1 else self.w_orb
-        centre, rx, ry = orb.shape()
-        root = self.guide.parentWidget()
-        return self.guide.mapFrom(root, orb.mapTo(root, centre.toPoint())).toPointF(), rx, ry
-
+    # ------------------------------------------------------------------ the build guide
     def guide_message(self, msg: dict) -> None:
         """A `guide` message from main.py (the server's, or a REST click-open):
-        the pane applies it. The morph plays only when the Ombri view is on
-        screen; elsewhere the pane settles and shows when the view comes back."""
-        on_screen = self.view == "ombri" and self.isVisible()
-        self.guide.apply(msg, self._orb_origin() if on_screen else None, animate=on_screen)
-        self._refresh()
+        the keeper applies it and the chat's live card shows it. A guide or
+        its list opening opens the chat on the conversation (owner
+        2026-12-01: everything visual is in the chat)."""
+        self.guide.apply(msg)
+        if str(msg.get("action") or "") in ("open", "list") and self.guide.active:
+            self.open_chat(0)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self.stack and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
             # The stack sits inside the home column now: map it into the root.
-            top_left = self.stack.mapTo(self.root, QPoint(0, 0))
-            self.guide.setGeometry(QRect(top_left, self.stack.size()))
             self._place_recipe()
         return super().eventFilter(obj, event)
 
@@ -1062,8 +1046,8 @@ class MainWindow(QWidget):
             self.recipe.refresh_icons()
             self.chat.refresh_recipe_icons()
 
-    def keyPressEvent(self, event) -> None:  # noqa: N802 - the pane's keys: arrows, Home/End, 1-9, Esc
-        if self.view == "ombri" and self.guide.active and self.guide.handle_key(event):
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - the guide's keys: arrows, Home/End, 1-9, Esc
+        if self.chat_open and self.guide.active and self.guide.handle_key(event):
             event.accept()
             return
         super().keyPressEvent(event)

@@ -2,7 +2,7 @@
 keyboard>=0.13.5
 pywin32>=306
 mss>=9.0.1
-Pillow>=10.0.0
+Pillow>=13.0.0
 sounddevice>=0.4.6
 numpy>=1.26
 # Runs the mic's voice-activity model (client/assets/silero_vad.onnx).
@@ -11,7 +11,7 @@ pygame-ce>=2.5.0
 # Only QtCore/QtGui/QtWidgets are used - the full "pyside6" package adds ~450 MB
 # of modules (web engine, 3D, ...) the client never loads.
 pyside6-essentials>=6.7.0
-python-dotenv>=1.0.1
+python-dotenv>=1.2.2
 playsound3>=3.0.0
 websockets>=13.0
 # Lowers the game's own volume while Ombri speaks (client/ducking.py).
@@ -19,3 +19,7 @@ pycaw>=20240316
 # "Ei, Ombri" / "chega" (client/voice_commands.py, opt-in): local keyword spotting.
 # Models (Apache-2.0) download on first use into %LOCALAPPDATA%/Parca/models.
 vosk==0.3.45
+# Security floors (audit M4, 2026-11-28): not imported by the client directly, they
+# arrive with other packages; the floors make an update pull in the fixed versions.
+requests>=2.33.0
+certifi>=2026.10.18

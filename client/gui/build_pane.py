@@ -1,34 +1,18 @@
-"""client/gui/build_pane.py — the Build pane: Ombri's orb becomes a hand-made
-Minecraft build shown one layer at a time (server/build_guide.py; the owner's
-idea and Claude's brief, docs/agents/arena_handoff.md, 2026-11-22; PR 2 of 4).
+"""client/gui/build_pane.py — the build guide's shared parts: its state keeper
+and the pieces both of its views draw with (server/build_guide.py; the
+owner's idea and Claude's brief, docs/agents/arena_handoff.md, 2026-11-22).
 
 What is here
-- `GuideMorph`: an overlay on the window's Ombri view. Closed, it is hidden
-  and the status page is as always. Opening a guide is NOT a page switch:
-  the orb (the shadow head's dark body with its neon rim) swells, its edge
-  goes liquid, and that one shape stretches into the pane's rounded glass
-  rectangle - `blob_path()` interpolates the outline point by point from the
-  head's ellipse to the rounded rect, with low-frequency wobbles that are
-  zero at both ends - and the content fades in only once the shape has
-  settled. Closing is the reverse, ending with one overshoot-and-settle
-  breath before the real orb is shown again. ~0.7 s open, ~0.66 s close,
-  ease-out, 30 fps at most; the timer runs only while something moves and
-  never while the window is hidden. Reduced motion (Windows' "show
-  animations" off, or OMBRI_REDUCED_MOTION=1) = a plain fade, no wobble.
-- `BuildPane`: the content. A small orb stays alive in its corner (the same
-  OrbWidget as the status page, so it listens, thinks and speaks as always);
-  a voice command sends a ripple from it across the pane (`_RippleLayer`).
-  The layer "4 / 9" large; the layer grid (`LayerGrid`: rows back to front,
-  the front row at the bottom; this layer's blocks lit, air over blocks of
-  the layer below as a dim footprint; a layer change ripples out from the
-  grid's centre, ~340 ms; a faint slow shimmer on the glass); the hint; the
-  material chips (colour, name, this layer's count, what is left of the
-  total - all counted by the server's code, never typed here); round glass
-  back / next buttons; the keys. The list page ("quero construir uma casa",
-  or the status page's "Construir" button): the builds as rows to click.
-  With listening mode on, "próxima" / "volta" said alone are heard on the PC
-  (client/voice_commands.py GUIDE_PHRASES) and arrive as a `step` message:
-  the pane moves as for its keys, with the spoken command's ripple.
+- `GuideKeeper`: the guide's one state (the open build, the layer, the list).
+  Since 2026-12-01 (owner) the main window shows NO pane: the guide is a live
+  card in the chat (client/gui/build_card.py) and, over the game, the in-game
+  pane (client/gui/game_pane.py); both follow the keeper. The window's old
+  Build pane (`BuildPane`, `GuideMorph` and its orb-to-pane morph) is gone.
+- `LayerGrid` (rows back to front, this layer's blocks lit, the layer below
+  as a dim footprint), the material helpers (`merge_materials`,
+  `card_order`, `block_colors`), the shared picture and icon cache `ASSETS`,
+  `RoundButton` / `_RippleLayer` (the in-game pane's), and the morph timing
+  functions the in-game pane's harness still checks.
 
 The state lives here, in memory: the open build (the whole JSON the server
 sent in the `guide` message - client/ is public, the builds are not), the
@@ -38,8 +22,8 @@ is. Nothing is written anywhere.
 
 2026-11-24 (the in-game pane, client/gui/game_pane.py): the morph's timing
 is the module functions `morph_progress()`, `content_opacity()` and
-`face_opacity()`, shared by `GuideMorph` here and the pane over the game, so
-both move exactly alike.
+`face_opacity()`; since 2026-12-01 only the in-game pane uses them (the
+window's morph is gone).
 
 2026-11-24 (PR 3b, the real screenshots): every step shows the owner's own
 game screenshot of the build up to that layer (`_Shot`, above the grid), and
@@ -62,17 +46,16 @@ import time
 
 import base64
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
+    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
     QToolTip, QVBoxLayout, QWidget,
 )
 
 from client.build_assets import block_id, valid_shot
-from client.gui import indicator
-from client.gui.fonts import HEADING_FAMILY
-from client.gui.shadow import BLUE, BODY, CORAL, HEAD_CY, HEAD_RX, MAGENTA
+from client.gui import anim_icons
+from client.gui.shadow import BLUE, CORAL, MAGENTA
 from client.gui.ui_texts import ui
 from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
@@ -882,6 +865,7 @@ class RoundButton(QPushButton):
         self.setFlat(True)
         self.setStyleSheet("background: transparent; border: none;")
         self._hover = False
+        self._player = anim_icons.HoverPlayer(self, icon, self.update)  # the icon moves once per hover
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._hover = True
@@ -908,7 +892,7 @@ class RoundButton(QPushButton):
         p.drawEllipse(rect)
         p.setOpacity(1.0 if on else 0.4)
         n = round(rect.width() * 0.42)
-        pix = line_icon(self._icon, TEXT, n).pixmap(n, n)
+        pix = line_icon(self._icon, TEXT, n, self._player.frame).pixmap(n, n)
         p.drawPixmap(QPointF(rect.center().x() - n / 2, rect.center().y() - n / 2), pix)
         p.end()
 
@@ -1020,280 +1004,25 @@ class _BuildRow(QPushButton):
 
 
 # --------------------------------------------------------------------------- #
-# The pane's content
+# The guide's keeper (no widget: the window shows no pane since 2026-12-01)
 # --------------------------------------------------------------------------- #
-class BuildPane(QWidget):
-    """The content inside the glass: a view only; `GuideMorph` holds the state
-    and feeds it (`show_build`, `show_layer`, `show_list`)."""
-    next_clicked = Signal()
-    back_clicked = Signal()
-    close_clicked = Signal()
-    build_clicked = Signal(str)
-
-    def __init__(self, parent: QWidget, small_orb: QWidget) -> None:
-        super().__init__(parent)
-        self.lang = "pt"
-        self.keys = {"ask": "F8", "note": "F6", "pad": None}
-        self.small_orb = small_orb
-        self._chips: list[_Chip] = []
-        self._colors: dict[str, QColor] = {}
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-        col = QVBoxLayout(self)
-        col.setContentsMargins(18, 14, 18, 14)
-        col.setSpacing(8)
-
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        small_orb.setParent(self)
-        head.addWidget(small_orb, 0, Qt.AlignmentFlag.AlignVCenter)
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        self.caps = _label(name="caps")
-        self.title = _label(size=15, weight=600)
-        titles.addWidget(self.caps)
-        titles.addWidget(self.title)
-        head.addLayout(titles, 1)
-        self.number = QLabel()
-        self.number.setTextFormat(Qt.TextFormat.RichText)
-        self.number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        head.addWidget(self.number)
-        self.close_btn = RoundButton("close", 34)
-        self.close_btn.clicked.connect(self.close_clicked.emit)
-        head.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        col.addLayout(head)
-
-        self.pages = QStackedWidget()
-        self.pages.setStyleSheet("background: transparent;")
-        col.addWidget(self.pages, 1)
-
-        # Page 0: the build.
-        build_page = QWidget()
-        bcol = QVBoxLayout(build_page)
-        bcol.setContentsMargins(0, 0, 0, 0)
-        bcol.setSpacing(8)
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        host = QWidget()
-        self._hcol = hcol = QVBoxLayout(host)
-        hcol.setContentsMargins(0, 0, 4, 0)
-        hcol.setSpacing(8)
-        self.shot = _Shot()  # the step's real screenshot (server/build_shots.py), hidden when there is none
-        self.shot.hide()
-        self.grid = LayerGrid()
-        self.front = _label(name="caps")
-        self.front.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.hint = _label(size=14, color=TEXT_2)
-        self.hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.hint.setWordWrap(True)
-        self.chips_host = QWidget()
-        self.chips_col = QVBoxLayout(self.chips_host)
-        self.chips_col.setContentsMargins(0, 2, 0, 0)
-        self.chips_col.setSpacing(4)
-        self._with_shot: bool | None = None
-        self._build: dict | None = None
-        self._arrange(False)
-        self.scroll.setWidget(host)
-        bcol.addWidget(self.scroll, 1)
-        nav = QHBoxLayout()
-        nav.setSpacing(10)
-        self.back_btn = RoundButton("chevron_left")
-        self.next_btn = RoundButton("chevron_right")
-        self.back_btn.clicked.connect(self.back_clicked.emit)
-        self.next_btn.clicked.connect(self.next_clicked.emit)
-        nav.addWidget(self.back_btn)
-        mid = QVBoxLayout()
-        mid.setSpacing(2)
-        self.voice_hint = _label(size=12, color=TEXT_2)
-        self.voice_hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.voice_hint.setWordWrap(True)
-        self.keys_hint = _label(size=11, color=TEXT_3)
-        self.keys_hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        mid.addWidget(self.voice_hint)
-        mid.addWidget(self.keys_hint)
-        nav.addLayout(mid, 1)
-        nav.addWidget(self.next_btn)
-        bcol.addLayout(nav)
-        self.pages.addWidget(build_page)
-
-        # Page 1: the list of builds.
-        list_page = QWidget()
-        lcol = QVBoxLayout(list_page)
-        lcol.setContentsMargins(0, 6, 0, 0)
-        lcol.setSpacing(10)
-        self.list_title = _label(size=20, weight=600, heading=True)
-        self.list_title.setWordWrap(True)
-        lcol.addWidget(self.list_title)
-        self.list_hint = _label(size=13, color=TEXT_2)
-        self.list_hint.setWordWrap(True)
-        lcol.addWidget(self.list_hint)
-        self.list_scroll = QScrollArea()
-        self.list_scroll.setWidgetResizable(True)
-        self.list_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list_host = QWidget()
-        self.list_col = QVBoxLayout(self.list_host)
-        self.list_col.setContentsMargins(0, 0, 4, 0)
-        self.list_col.setSpacing(8)
-        self.list_col.addStretch(1)
-        self.list_scroll.setWidget(self.list_host)
-        lcol.addWidget(self.list_scroll, 1)
-        self.list_status = _label(size=13, color=TEXT_2)
-        self.list_status.setWordWrap(True)
-        lcol.addWidget(self.list_status)
-        self.pages.addWidget(list_page)
-
-        self.ripple = _RippleLayer(self)
-        self.ripple.raise_()
-        self._texts()
-
-    # ---- texts ----------------------------------------------------------
-    def set_language(self, lang: str, keys: dict) -> None:
-        self.lang, self.keys = lang, dict(keys)
-        self._texts()
-
-    def _texts(self) -> None:
-        L = self.lang
-        self.caps.setText(ui(L, "guide_caps"))
-        self.front.setText("▼ " + ui(L, "guide_front"))
-        self.close_btn.setToolTip(ui(L, "guide_close"))
-        self.back_btn.setToolTip(ui(L, "guide_back"))
-        self.voice_hint.setText(ui(L, "guide_voice_hint", ask=self.keys.get("ask", "F8")))
-        self.keys_hint.setText(ui(L, "guide_keys_hint"))
-        self.list_title.setText(ui(L, "guide_list_title"))
-        self.list_hint.setText(ui(L, "guide_list_hint", ask=self.keys.get("ask", "F8")))
-
-    # ---- the build page -------------------------------------------------
-    GRID_W_WITH_SHOT = 260  # the grid under the chips when the step has its picture: smaller cells
-
-    def _arrange(self, with_shot: bool) -> None:
-        """The step card's order. With the real screenshot (the brief's card):
-        the picture, the hint, the chips, then the grid - smaller - for the
-        exact pattern. Without one: the grid first, as before."""
-        if with_shot == self._with_shot:
-            return
-        self._with_shot = with_shot
-        col = self._hcol
-        order = (self.shot, self.hint, self.chips_host, self.grid, self.front) if with_shot \
-            else (self.shot, self.grid, self.front, self.hint, self.chips_host)
-        for w in order:
-            col.removeWidget(w)  # Qt deletes the item itself: a takeAt() item PySide drops later would keep
-        while col.count():  # the widget's size cache on the dead item, and the new one would never refresh
-            col.takeAt(0)  # (the hint stayed one line high after a longer text); the stretch goes
-        for w in order:
-            if w is self.grid:
-                col.addWidget(w, 0, Qt.AlignmentFlag.AlignHCenter)
-            else:
-                col.addWidget(w)
-        col.addStretch(1)
-        if self._build is not None:
-            self._fit_grid()
-
-    def _fit_grid(self) -> None:
-        if self._build is None:
-            return
-        width = self.width() - 44 if self.width() > 100 else 360
-        if self._with_shot:
-            width = min(width, self.GRID_W_WITH_SHOT)
-        layer = self.grid._layer
-        self.grid.set_build(self._build, width, self.lang)
-        if layer:
-            self.grid.set_layer(layer, animate=False)
-
-    def show_build(self, name: str, build: dict) -> None:
-        self.title.setText(name)
-        self._colors = block_colors(build.get("palette") or {})
-        self._build = build
-        self._fit_grid()
-        self.pages.setCurrentIndex(0)
-
-    def show_layer(self, layer: int, total: int, materials: list[dict], hint: str, animate: bool,
-                   shot: QImage | None = None) -> None:
-        L = self.lang
-        self.shot.set_image(shot)
-        self._arrange(shot is not None and not shot.isNull())
-        self.grid.set_layer(layer, animate)
-        self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:34px; font-weight:600;"
-                            f" color:{ACCENT}'>{layer}</span>"
-                            f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:18px; color:{TEXT_2}'> / {total}</span>")
-        self.hint.setText(hint)
-        self.hint.setVisible(bool(hint))
-        self.number.setToolTip(f"{ui(L, 'guide_layer_caps').capitalize()} {layer} / {total}")
-        self.back_btn.setEnabled(layer > 1)
-        self.next_btn.setToolTip(ui(L, "guide_finish" if layer >= total else "guide_next"))
-        materials = card_order(merge_materials(materials))  # one chip per block, this layer's blocks first
-        while len(self._chips) < len(materials):
-            chip = _Chip()
-            self._chips.append(chip)
-            self.chips_col.addWidget(chip)
-        for i, chip in enumerate(self._chips):
-            if i < len(materials):
-                m = materials[i]
-                chip.set_material(m, self._colors.get(str(m.get("char")), QColor(TEXT_3)), L)
-                chip.show()
-            else:
-                chip.hide()
-
-    def refresh_icons(self) -> None:
-        """Icons that landed after the chips were drawn."""
-        for chip in self._chips:
-            if not chip.isHidden():
-                chip.refresh_icon()
-
-    # ---- the list page --------------------------------------------------
-    def show_list(self, builds: list[dict], game: str, error: str = "") -> None:
-        L = self.lang
-        self.title.setText(game or "")
-        self.number.setText("")
-        while self.list_col.count() > 1:  # keep the trailing stretch
-            item = self.list_col.takeAt(0)
-            if item.widget() is not None:
-                item.widget().setParent(None)
-                item.widget().deleteLater()
-        for i, b in enumerate(builds):
-            row = _BuildRow(b, L)
-            row.clicked.connect(lambda _=False, gid=row.guide_id: self._pick(gid))
-            self.list_col.insertWidget(i, row)
-        if error:
-            self.list_status.setText(ui(L, "guide_list_error", error=error))
-        elif not builds:
-            self.list_status.setText(ui(L, "guide_list_empty", game=game) if game else ui(L, "guide_list_empty_nogame"))
-        else:
-            self.list_status.setText("")
-        self.pages.setCurrentIndex(1)
-
-    def _pick(self, guide_id: str) -> None:
-        self.list_status.setText(ui(self.lang, "guide_loading"))
-        self.build_clicked.emit(guide_id)
-
-    def show_error(self, error: str) -> None:
-        self.list_status.setText(ui(self.lang, "guide_list_error", error=error))
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        self.ripple.setGeometry(self.rect())
-        super().resizeEvent(event)
-
-    def orb_centre(self) -> QPointF:
-        return QPointF(self.small_orb.mapTo(self, self.small_orb.rect().center()))
-
-
-# --------------------------------------------------------------------------- #
-# The overlay: the orb becomes the pane
-# --------------------------------------------------------------------------- #
-class GuideMorph(QWidget):
-    """The Build pane's keeper: the state (build, layer, listing), the glass
-    shape and its morph from and back to the orb. `apply()` takes the
-    server's `guide` message; the buttons and keys move without a turn."""
+class GuideKeeper(QObject):
+    """The build guide's one state (build, layer, listing), in memory.
+    `apply()` takes the server's `guide` message; the chat's live build card
+    (client/gui/build_card.py) and the in-game pane (client/gui/game_pane.py)
+    show it, and their buttons and keys move it without a turn. Owner
+    2026-12-01: the main window has no pane - everything visual is in the
+    chat - so the morph and the window's BuildPane are gone; the keeper's
+    API (state, step, go, close_guide, guide_assets, the signals) is what
+    the GuideMorph had."""
     state_changed = Signal(str, int, bool)  # guide id ("" when none), layer, listing
     open_requested = Signal(str)  # a build clicked in the list: main.py fetches it and sends `open`
-    closed = Signal(bool)  # the pane closed (True = the last layer was finished)
+    closed = Signal(bool)  # the guide closed (True = the last layer was finished)
     finished = Signal(str, str)  # the last layer was finished: guide id, name (the in-game pane shows the front shot)
-    phase_changed = Signal(str)  # opening | open | closing | closed: the window hides its orb meanwhile
+    view_changed = Signal()  # anything the card shows changed (layer, list, error, an icon or a shot)
+    spoken = Signal()  # a voice command moved it (the card's small pulse)
 
-    def __init__(self, parent: QWidget, small_orb: QWidget) -> None:
+    def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.guide_id: str | None = None
         self.name = ""
@@ -1303,74 +1032,52 @@ class GuideMorph(QWidget):
         self.materials_by_layer: list[list[dict]] = []
         self.hints: list[str] = []
         self.listing = False
+        self.builds: list[dict] = []  # the list's builds while listing
+        self.error = ""  # the list's fetch error, or a failed open
+        self.loading = ""  # the id of a build clicked in the list, until it opens
         self.game = ""
-        self.phase = "closed"  # closed | opening | open | closing
-        self._t0 = 0.0
-        self._origin = QPointF(0, 0)
-        self._radii = (34.0, 30.0)
-        self._done = False
-        self._pending_open: tuple | None = None
-        self._clock = time.monotonic()
-        self.pane = BuildPane(self, small_orb)
-        self.pane.hide()
-        self._fade = QGraphicsOpacityEffect(self.pane)
-        self._fade.setOpacity(1.0)
-        self._fade.setEnabled(False)
-        self.pane.setGraphicsEffect(self._fade)
-        self.pane.next_clicked.connect(lambda: self.step(1))
-        self.pane.back_clicked.connect(lambda: self.step(-1))
-        self.pane.close_clicked.connect(lambda: self.close_guide(False))
-        self.pane.build_clicked.connect(self.open_requested.emit)
-        self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.timeout.connect(self._tick)
-        self.hide()
 
     # ---- state --------------------------------------------------------------
     @property
     def active(self) -> bool:
-        """Something to show (a build, the list, or a morph still running)."""
-        return self.phase != "closed"
-
-    @property
-    def small_orb(self) -> QWidget:
-        return self.pane.small_orb
+        """Something to show: a build, or the list."""
+        return self.build is not None or self.listing
 
     def state(self) -> dict:
         """What the next turn_start.guide should say."""
-        if self.guide_id and self.phase in ("opening", "open"):
+        if self.guide_id and self.build is not None:
             return {"id": self.guide_id, "layer": self.layer}
-        if self.listing and self.phase in ("opening", "open"):
+        if self.listing:
             return {"list": True}
         return {}
-
-    def set_language(self, lang: str, keys: dict) -> None:
-        self.pane.set_language(lang, keys)
-        if self.build is not None and self.phase in ("opening", "open"):
-            self._show_layer(self.layer, animate=False)
 
     def set_game(self, game: str | None) -> None:
         self.game = game or ""
 
-    def pane_rect(self) -> QRectF:
-        w, h = (self.width(), self.height()) if self.width() >= 100 else self.sizeHint().toTuple()
-        return QRectF(PANE_MARGIN, 4, w - 2 * PANE_MARGIN, h - PANE_MARGIN - 4)
+    def materials(self, layer: int | None = None) -> list[dict]:
+        """One row per block for `layer` (default: the one showing), this layer's blocks first."""
+        layer = self.layer if layer is None else layer
+        rows = self.materials_by_layer[layer - 1] if 0 < layer <= len(self.materials_by_layer) else []
+        return card_order(merge_materials(rows))
+
+    def hint(self, layer: int | None = None) -> str:
+        layer = self.layer if layer is None else layer
+        return self.hints[layer - 1] if 0 < layer <= len(self.hints) else ""
+
+    def shot(self) -> QImage | None:
+        return ASSETS.layer_shot(self.guide_id, self.layer) if self.guide_id else None
 
     def _emit_state(self) -> None:
         self.state_changed.emit(self.guide_id or "", self.layer if self.guide_id else 0,
                                 bool(self.listing and not self.guide_id))
 
     # ---- the guide messages -------------------------------------------------
-    def apply(self, msg: dict, origin: tuple[QPointF, float, float] | None = None, animate: bool = True) -> None:
+    def apply(self, msg: dict) -> None:
         """A `guide` message (server/build_guide.py `message()`, or main.py's
         REST click-open in the same shape): open / layer / close / list, plus
-        the UI-only `error` and `step` (a word heard on the PC). `origin` = (centre, rx, ry) of the orb in this
-        widget's coordinates, where the drop starts; `animate` False when no
-        one would see the morph (another view, the window in the tray): the
-        pane settles at once and shows when the view comes back."""
+        the UI-only `error` and `step` (a word heard on the PC)."""
         action = str(msg.get("action") or "")
-        spoken = str(msg.get("command") or "") not in ("", "click")
-        self.pane.setGeometry(self.pane_rect().toRect())
+        said = str(msg.get("command") or "") not in ("", "click")
         if action in ("open", "layer"):
             ASSETS.take_message_shot(msg)  # the step's real screenshot rides with the message
         if action == "open":
@@ -1380,37 +1087,24 @@ class GuideMorph(QWidget):
             self.guide_id = str(msg.get("id") or build.get("id") or "")
             self.name = str(msg.get("name") or self.guide_id)
             self.build = build
-            self.listing = False
-            self._done = False
+            self.listing, self.builds, self.error, self.loading = False, [], "", ""
             by_layer = msg.get("materials_by_layer")
             self.materials_by_layer = [list(m) for m in by_layer] if isinstance(by_layer, list) else []
             hints = msg.get("hints")
             self.hints = [str(h or "") for h in hints] if isinstance(hints, list) else []
             self.total = int(msg.get("layers") or len(layer_rows(build)) or 1)
-            layer = int(msg.get("layer") or 1)
-            self.layer = max(1, min(layer, self.total))
+            self.layer = max(1, min(int(msg.get("layer") or 1), self.total))
             if not self.materials_by_layer and isinstance(msg.get("materials"), list):
                 self.materials_by_layer = [list(msg["materials"])] * self.total
-            self.pane.show_build(self.name, build)
-            self._show_layer(self.layer, animate=False)
-            self._open(origin, animate)
-            if spoken:
-                self.pulse()
         elif action == "layer":
-            if self.build is None or self.phase not in ("opening", "open"):
+            if self.build is None or str(msg.get("id") or self.guide_id) != self.guide_id:
                 return
-            if str(msg.get("id") or self.guide_id) != self.guide_id:
-                return
-            layer = int(msg.get("layer") or self.layer)
-            self._show_layer(max(1, min(layer, self.total)), animate=True)
-            if spoken:
-                self.pulse()
+            self.layer = max(1, min(int(msg.get("layer") or self.layer), self.total))
         elif action == "step":
             # A word heard on the PC (client/voice_commands.py, listening mode
-            # on): "próxima" / "volta" said alone. Moves as the keys do - next
-            # on the last layer finishes the build - with the spoken command's
-            # ripple; `step()` emits the state itself.
-            if self.build is None or self.phase not in ("opening", "open"):
+            # on): "próxima" / "volta" said alone - moves as the keys do; `step()`
+            # emits the state itself.
+            if self.build is None:
                 return
             try:
                 delta = int(msg.get("delta") or 0)
@@ -1418,52 +1112,56 @@ class GuideMorph(QWidget):
                 delta = 0
             if delta:
                 self.step(1 if delta > 0 else -1)
-            if spoken and self.build is not None:
-                self.pulse()
+            if said:
+                self.spoken.emit()
             return
         elif action == "close":
-            if self.phase in ("opening", "open"):
-                self.close_guide(bool(msg.get("done")), animate)  # emits the state itself
+            if self.active:
+                self.close_guide(bool(msg.get("done")))  # emits the state itself
             return
         elif action == "list":
             builds = msg.get("builds")
             self.guide_id, self.build, self.layer, self.total = None, None, 0, 0
-            self.listing = True
-            self.pane.show_list([b for b in (builds if isinstance(builds, list) else []) if isinstance(b, dict)],
-                                str(msg.get("game") or self.game), str(msg.get("error") or ""))
-            self._open(origin, animate)
-            if spoken:
-                self.pulse()
+            self.materials_by_layer, self.hints = [], []
+            self.listing, self.loading = True, ""
+            self.builds = [b for b in (builds if isinstance(builds, list) else []) if isinstance(b, dict)]
+            self.error = str(msg.get("error") or "")
+            if msg.get("game"):
+                self.game = str(msg["game"])
         elif action == "error":
-            self.pane.show_error(str(msg.get("error") or "?"))
+            self.error, self.loading = str(msg.get("error") or "?"), ""
+            self.view_changed.emit()
             return  # nothing moved
+        else:
+            return
+        self.view_changed.emit()
+        if said:
+            self.spoken.emit()
         self._emit_state()
-
-    def _show_layer(self, layer: int, animate: bool) -> None:
-        self.layer = layer
-        materials = self.materials_by_layer[layer - 1] if layer - 1 < len(self.materials_by_layer) else []
-        hint = self.hints[layer - 1] if layer - 1 < len(self.hints) else ""
-        self.pane.show_layer(layer, self.total, materials, hint, animate, ASSETS.layer_shot(self.guide_id, layer))
 
     def guide_assets(self, msg: dict) -> None:
         """A `guide_assets` message (main.py, client/build_assets.py): icons
-        and shots into the shared cache; the step on screen is redrawn when
-        it gains its picture or an icon."""
+        and shots into the shared cache; the card redraws when the step on
+        screen gains its picture or an icon."""
         icons = ASSETS.put_icons(msg.get("icons") if isinstance(msg.get("icons"), dict) else {})
         gid = str(msg.get("id") or "")
         shots = ASSETS.put_shots(gid, msg.get("shots") if isinstance(msg.get("shots"), dict) else {})
-        if self.build is None or self.phase not in ("opening", "open"):
+        if self.build is None:
             return
-        if icons:
-            self.pane.refresh_icons()
-        if shots and gid == self.guide_id and f"layer_{self.layer}" in shots:
-            self._show_layer(self.layer, animate=False)  # the step gains its picture
+        if icons or (shots and gid == self.guide_id and f"layer_{self.layer}" in shots):
+            self.view_changed.emit()
+
+    def request_open(self, guide_id: str) -> None:
+        """A build clicked in the list: main.py fetches it and sends `open`."""
+        self.loading, self.error = guide_id, ""
+        self.view_changed.emit()
+        self.open_requested.emit(guide_id)
 
     # ---- the buttons and keys ----------------------------------------------
     def step(self, delta: int) -> None:
         """Next / back without a turn. Next on the last layer finishes the
-        build and closes the pane, as the server's own rule does."""
-        if self.build is None or self.phase not in ("opening", "open"):
+        build and closes the guide, as the server's own rule does."""
+        if self.build is None:
             return
         target = self.layer + delta
         if target > self.total:
@@ -1471,19 +1169,21 @@ class GuideMorph(QWidget):
             return
         if target < 1:
             return
-        self._show_layer(target, animate=True)
+        self.layer = target
+        self.view_changed.emit()
         self._emit_state()
 
     def go(self, layer: int) -> None:
-        if self.build is None or self.phase not in ("opening", "open") or not 1 <= layer <= self.total:
+        if self.build is None or not 1 <= layer <= self.total:
             return
-        self._show_layer(layer, animate=True)
+        self.layer = layer
+        self.view_changed.emit()
         self._emit_state()
 
     def handle_key(self, event) -> bool:
-        """The window's keys while the pane shows: arrows / PageUp / PageDown
-        move, Home / End jump, 1-9 jump, Esc closes. True when used."""
-        if self.phase not in ("opening", "open"):
+        """The window's keys while the guide is open: arrows / PageUp /
+        PageDown move, Home / End jump, 1-9 jump, Esc closes. True when used."""
+        if not self.active:
             return False
         key = event.key()
         if key == Qt.Key.Key_Escape:
@@ -1491,10 +1191,10 @@ class GuideMorph(QWidget):
             return True
         if self.build is None:
             return False
-        if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown, Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
             self.step(1)
             return True
-        if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp, Qt.Key.Key_Backspace):
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
             self.step(-1)
             return True
         if key == Qt.Key.Key_Home:
@@ -1508,157 +1208,13 @@ class GuideMorph(QWidget):
             return True
         return False
 
-    def close_guide(self, done: bool = False, animate: bool = True) -> None:
-        if self.phase not in ("opening", "open"):
+    def close_guide(self, done: bool = False) -> None:
+        if not self.active:
             return
-        self._done = done
         if done and self.guide_id:
             self.finished.emit(self.guide_id, self.name)
         self.guide_id, self.build, self.layer, self.total, self.listing = None, None, 0, 0, False
-        self.materials_by_layer, self.hints = [], []
+        self.materials_by_layer, self.hints, self.builds, self.error, self.loading = [], [], [], "", ""
         self._emit_state()
-        self._start("closing", animate and self.isVisible())
+        self.view_changed.emit()
         self.closed.emit(done)
-
-    def pulse(self) -> None:
-        """A voice command landed: a ripple from the small orb across the pane."""
-        if self.phase == "open" and self.isVisible():
-            self.pane.ripple.start(self.pane.orb_centre())
-
-    # ---- the morph ----------------------------------------------------------
-    def _open(self, origin: tuple[QPointF, float, float] | None, animate: bool) -> None:
-        if self.phase in ("opening", "open"):
-            return  # a new build inside an open pane: the content changed, the glass stays
-        if origin is not None:
-            self._origin, self._radii = origin[0], (origin[1], origin[2])
-        else:
-            rect = self.pane_rect()
-            self._origin, self._radii = QPointF(rect.center().x(), rect.top() + 70), (34.0, 30.0)
-        self.pane.hide()
-        self._start("opening", animate)
-
-    def _start(self, phase: str, animate: bool) -> None:
-        """`animate` False: no one would see it (another view, the tray) -
-        settle at once. The window shows and hides this overlay with its
-        views; a close hides it itself when done."""
-        self.phase = phase
-        self._t0 = time.monotonic()
-        self.phase_changed.emit(phase)
-        if not animate:
-            self._finish()
-            return
-        self.show()
-        self.raise_()
-        self._timer.start(FRAME_MS)
-        self._tick()
-
-    def _finish(self) -> None:
-        self._timer.stop()
-        if self.phase == "opening":
-            self.phase = "open"
-            self._fade.setEnabled(False)
-            self._fade.setOpacity(1.0)
-            self.pane.setGeometry(self.pane_rect().toRect())
-            self.pane.show()
-            self.pane.raise_()
-            self.pane.setFocus()
-        elif self.phase == "closing":
-            self.phase = "closed"
-            self.pane.hide()
-            self.hide()
-        self.update()
-        self.phase_changed.emit(self.phase)
-
-    def _tick(self) -> None:
-        if self.phase not in ("opening", "closing"):
-            self._timer.stop()
-            return
-        length = OPEN_MS if self.phase == "opening" else CLOSE_MS
-        if reduced_motion():
-            length = FADE_MS
-        ms = (time.monotonic() - self._t0) * 1000
-        if ms >= length:
-            self._finish()
-            return
-        a = content_opacity(self.phase, ms, reduced_motion())
-        if a > 0.0:
-            if not self.pane.isVisible():
-                self.pane.setGeometry(self.pane_rect().toRect())
-                self.pane.show()
-            self._fade.setEnabled(True)
-            self._fade.setOpacity(a)
-        else:
-            self.pane.hide()
-        self.update()
-
-    def shape_progress(self, now: float | None = None) -> tuple[float, float, float, float]:
-        """(e, swell, wobble, opacity) of the glass at `now` - `morph_progress()`
-        for this morph's phase and clock."""
-        now = time.monotonic() if now is None else now
-        return morph_progress(self.phase, (now - self._t0) * 1000, reduced_motion())
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        if self.phase == "closed":
-            return
-        e, swell, wobble, opacity = self.shape_progress()
-        t = time.monotonic() - self._clock
-        pane = self.pane_rect()
-        rx, ry = self._radii
-        if e < 0.0:  # the breath at the end of a close: the orb's ellipse, a little larger
-            scale = 1.0 - e * 2.5
-            path = QPainterPath()
-            path.addEllipse(self._origin, rx * scale, ry * scale)
-            e = 0.0
-        else:
-            path = blob_path(self._origin, rx, ry, pane, PANE_RADIUS, e, wobble, t, swell)
-        p = QPainter(self)
-        p.setOpacity(opacity)
-        bright = 0.55 + 0.35 * math.sin(math.pi * e) if e < 1.0 else 0.55
-        paint_glass(p, path, bright, _mix(BODY, GLASS, e))
-        face = self._face_opacity()
-        if face > 0.0 and indicator.STYLE == "shadow":
-            # The real orb is hidden the moment the drop forms: its face is drawn
-            # here over the glass, melting away (or back) - one shape, no cut.
-            # Through an image layer: draw_shadow() sets its own opacities.
-            s_ = rx / HEAD_RX
-            box = s_ / 0.9
-            box_centre = QPointF(self._origin.x(), self._origin.y() - HEAD_CY * s_)
-            v = QPointF(self.mapFromGlobal(QCursor.pos())) - box_centre  # the eyes keep following the cursor
-            dist = max(1.0, math.hypot(v.x(), v.y()))
-            reach = min(1.0, dist / 250.0) / dist
-            side = int(box * 1.8)  # room for the glow around the head
-            dpr = self.devicePixelRatioF()
-            layer = QImage(int(side * dpr), int(side * dpr), QImage.Format.Format_ARGB32_Premultiplied)
-            layer.setDevicePixelRatio(dpr)
-            layer.fill(0)
-            q = QPainter(layer)
-            q.setRenderHint(QPainter.RenderHint.Antialiasing)
-            indicator.draw(q, QPointF(side / 2, side / 2), box, self.small_orb.state, time.monotonic() - self._clock,
-                           look=(v.x() * reach, v.y() * reach))
-            q.end()
-            p.setOpacity(opacity * face)
-            p.drawImage(QPointF(box_centre.x() - side / 2, box_centre.y() - side / 2), layer)
-        p.end()
-
-    def _face_opacity(self) -> float:
-        return face_opacity(self.phase, (time.monotonic() - self._t0) * 1000, reduced_motion())
-
-    def hideEvent(self, event) -> None:  # noqa: N802 - nothing moves while the window is hidden
-        self._timer.stop()
-        super().hideEvent(event)
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        if self.phase in ("opening", "closing"):
-            self._timer.start(FRAME_MS)
-        elif self.phase == "open":
-            self.pane.setGeometry(self.pane_rect().toRect())
-            self.pane.show()
-        super().showEvent(event)
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        if self.phase == "open":
-            self.pane.setGeometry(self.pane_rect().toRect())
-        super().resizeEvent(event)
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(416, 680)
