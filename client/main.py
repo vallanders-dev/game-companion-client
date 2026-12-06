@@ -43,6 +43,7 @@ and ``SERVER_AUTH_TOKEN`` (see ``client/.env.example`` and
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import json
 import os
@@ -51,6 +52,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 
 from client import capture
 from client.capture import (
@@ -68,7 +70,7 @@ from client.capture import (
     remember_game_for_foreground,
     resolve_spoken_game,
 )
-from client import brewing_icons, build_assets, game_context, play_history, texts, voices
+from client import brewing_icons, build_assets, game_context, mod_install, play_history, texts, voices
 from client.config import (DEFAULT_SERVER_URL, FALLBACK_SERVER_URLS, load_client_settings, load_follow_up_seconds,
                            load_saved_voice, load_voice_commands, save_token)
 from client.fixed_audio import (
@@ -83,7 +85,8 @@ from client.listen import play_confirm_tone, play_stop_tone, preload_vad_model, 
 from client.net import AuthError, LiveTranscript, ServerError, ServerSession
 from client.recap_trigger import RecapTrigger
 from client.chat_inbox import ChatInbox
-from client import fixed_audio, own_voice
+from client.task_notices import TaskNotices
+from client import fixed_audio, own_voice, pending_writes, skin_install, skin_save
 from client.speech import AudioOut
 from client.launcher import install_launcher, relaunch_as_ombri, windowed_python
 from client.updater import check_for_update
@@ -107,6 +110,9 @@ _PAUSED = threading.Event()
 # note's yes/no buttons): docs/chat_redesign.md, 2026-11-23.
 _CHAT = ChatInbox()
 _CHAT.on_dropped = lambda: _UI.chat_done("failed")
+# A task Ombri started ended (an install, the launcher waits): said at once, or right
+# after the answer in progress - never lost (client/task_notices.py, owner 2026-12-04)
+_NOTICES = TaskNotices(hold=_PAUSED.is_set)
 # A --relaunched copy (admin relaunch, update restart) starts in the tray: the
 # game is usually in front, and opening the main window took its focus.
 _RELAUNCHED = False
@@ -129,6 +135,25 @@ _GUIDE: dict = {"id": None, "layer": 0, "list": False}
 # read "outra", "essa", "fecha" with the pane in mind. A copy of what the
 # pane reports - never the pictures' bytes, never a question.
 _PANE: dict = {}
+# A Minecraft install plan the server sent (server/mod_install.py), waiting for the
+# player's clear yes - a spoken "sim" the server confirmed, or the card's button.
+# Nothing is written before that (principle 3); it lapses after MODS_PENDING_S.
+_INSTALLED = mod_install.InstalledIndex()
+_MODS: dict = {"op": None, "items": [], "at": 0.0, "game_dir": None, "launcher": None, "busy": False}
+_MODS_LOCK = threading.Lock()
+MODS_PENDING_S = 600.0
+# The skin Ombri drew last (server/skins.py): what "Salvar" writes. Memory only.
+_SKIN: dict = {"png": "", "name": "", "model": "classic", "launcher": "", "at": 0.0}
+# The skin last saved, for "Colocar" (client/skin_install.py): its bytes, name, model, thumbnail, file.
+_SKIN_SAVED: dict = {}
+# A yes kept until the Minecraft Launcher closes, one per kind ("skin": "Colocar";
+# "fabric": the profile after the mods went in), also on disk (client/pending_writes.py).
+_WAITS: dict = {"skin": None, "fabric": None}
+SKIN_IN_GAME_S = 10.0  # the new skin on the in-game pane, then it goes (owner, 2026-12-03)
+REMIND_AGAIN_S = 20 * 60.0  # out of the game, the launcher still open: one more reminder after this
+REMIND_MAX = 3              # reminders per kept yes, all told (owner, 2026-12-03: the player may forget)
+SKIN_LOOK_S = 0.9  # "Procurando seu Minecraft…" stays this long: its own step, then the offer
+SKIN_ACTIVE_S = 3 * 3600.0
 PANE_STATE_KEYS = ("open", "kind", "folded", "index", "count", "pinned", "title", "query", "style", "guide")
 
 
@@ -544,6 +569,25 @@ class BargeInWatcher:
             time.sleep(self.poll_seconds)
 
 
+def _say_notices(barge: "BargeInWatcher | None"):
+    """Every finished-task notice waiting, in order. A key pressed during one
+    cuts it (it is put back, said after that question) and is returned as the
+    loop's next command, like _speak_line."""
+    while True:
+        line = _NOTICES.take()
+        if line is None:
+            return None
+        print(f"  {texts.spoken(line)}")
+        telemetry(f"  [tarefa] aviso: {line}")
+        if load_line(line, _voice) is None:
+            _UI.remind(texts.spoken(line))  # no baked line for this voice: the tray says it instead
+            continue
+        fired = _speak_line(line, barge, fallback_tone=False)
+        if fired is not None:
+            _NOTICES.put_back(line)
+            return fired
+
+
 def _speak_line(name: str, barge: "BargeInWatcher | None", *, fallback_tone: bool = True):
     """Speaks a baked end-of-turn line ("Anotado.", "Beleza!", no-notes, cap)
     and lets any trigger cut it: the player's next command outranks the
@@ -856,6 +900,437 @@ def _visual_field() -> dict | None:
     return {k: _PANE[k] for k in PANE_STATE_KEYS if k in _PANE}
 
 
+def _mods_field() -> dict:
+    """`turn_start.mods` for session.ask(): what the chat shows (a plan or
+    choices waiting) and which launcher started the game. net.py sends it
+    only when the server advertises "mod_install"; the server takes install
+    words only for Minecraft."""
+    with _MODS_LOCK:
+        if _MODS["op"] and time.monotonic() - _MODS["at"] > MODS_PENDING_S:
+            _MODS.update(op=None, items=[])
+        pending = _MODS["op"] if _MODS["op"] in ("plan", "choices") and not _MODS["busy"] else None
+        titles = [str(i.get("title") or "") for i in _MODS["items"]] if pending == "choices" else []
+        reinstall = pending == "plan" and bool(_MODS["items"]) and _MODS["items"][0].get("reinstall") is True
+    game_dir, launcher = game_context.java_install_target()
+    # what is installed already (Modrinth project ids, only when they match the folders now):
+    # "instala o Sodium" again hears "já está instalado" (owner, 2026-12-04)
+    return {"pending": pending, "choices": titles, "launcher": launcher, "installed": _INSTALLED.ids(game_dir),
+            "reinstall": reinstall}
+
+
+def _skin_field() -> dict:
+    """`turn_start.skin`: whether a skin Ombri drew is still on screen, so
+    "coloca uma coroa" / "salva a skin" mean it."""
+    active = bool(_SKIN["png"]) and time.monotonic() - _SKIN["at"] < SKIN_ACTIVE_S
+    library = False
+    if active:  # what Ombri's spoken "Posso salvar?" offers: also the launcher, when its library is there
+        appdata = _appdata()
+        try:
+            library = appdata is not None and skin_install.find_installs(appdata).get("library") is not None
+        except OSError:
+            library = False
+    return {"active": active, "library": library, "waiting": _WAITS.get("skin") is not None}
+
+
+def _apply_skin_message(body: dict) -> None:
+    """A `skin` message: "show" (keep it, show the preview) or "save"."""
+    if body.get("op") == "show" and isinstance(body.get("png"), str) and isinstance(body.get("preview"), str):
+        _SKIN.update(png=body["png"], name=str(body.get("name") or "skin")[:40],
+                     model="slim" if body.get("model") == "slim" else "classic",
+                     launcher=body.get("launcher") if isinstance(body.get("launcher"), str) else "",
+                     at=time.monotonic())
+        telemetry(f"  [skin] {_SKIN['name']} ({_SKIN['model']})")
+        _UI.chat_skin(_SKIN["name"], body["preview"], _SKIN["model"])
+        pane = body.get("pane") if isinstance(body.get("pane"), str) else ""
+        _show_skin_in_game(_SKIN["name"], pane or body["preview"])
+    elif body.get("op") == "save":
+        # the spoken yes to "Posso salvar e colocar no seu launcher?" carries add: save, then add (no offer card)
+        _skin_save(add=body.get("add") is True)
+    elif body.get("op") == "cancel_wait":
+        _skin_skip()  # "cancela" said while the yes waits for the launcher
+
+
+def _game_in_front() -> bool:
+    """A known game owns the foreground window (the player is playing, not
+    looking at Ombri's window)."""
+    try:
+        return detect_game(load_client_settings().game_aliases_path) is not None
+    except Exception:  # noqa: BLE001 - unsure: the chat card is there either way
+        return False
+
+
+def _show_skin_in_game(name: str, image_b64: str) -> None:
+    """In game, the new skin also shows on the in-game pane for
+    SKIN_IN_GAME_S, then the pane goes by itself (owner, 2026-12-03: the
+    player has to see it). A touch keeps it; a build guide or a video on the
+    pane is never covered (client/gui/game_pane.py `linger`)."""
+    if not image_b64 or not _game_in_front():
+        return
+    telemetry("  [skin] no painel do jogo")
+    _UI.visual({"action": "open", "linger": SKIN_IN_GAME_S,
+                "items": [{"title": name or "skin", "image": image_b64, "mime": "image/png", "kind": "idea",
+                           "fit": True}]})
+
+
+def _skin_save(add: bool = False) -> None:
+    """Write the shown skin to Pictures/Ombri/skins (the player's click or "salva a skin").
+    `add`: the player's spoken yes covered the launcher too - add it (or keep the
+    yes until the launcher closes) instead of offering."""
+    lang = voices.get(_voice).language
+    if not _SKIN["png"]:
+        _UI.skin_state("failed", skin_save.TEXTS.get(lang, skin_save.TEXTS["pt"])["failed"])
+        return
+    try:
+        path = skin_save.save(_SKIN["png"], _SKIN["name"])
+    except (OSError, ValueError) as exc:
+        telemetry(f"  [skin] não salvei: {type(exc).__name__}")
+        _UI.skin_state("failed", skin_save.TEXTS.get(lang, skin_save.TEXTS["pt"])["failed"])
+        return
+    telemetry("  [skin] salva")
+    _SKIN_SAVED.clear()
+    _SKIN_SAVED.update(png=_SKIN["png"], name=_SKIN["name"], model=_SKIN["model"], launcher=_SKIN["launcher"],
+                       path=str(path))
+    # paragraph 1: where (the path opens Explorer on the file); then its own step, the look
+    _UI.skin_state("saved", skin_save.saved_line(path, lang), path=str(path))
+    target = _skin_add if add else _skin_offer
+    threading.Thread(target=target, args=() if add else (lang,), daemon=True, name="skin-offer").start()
+
+
+def _appdata() -> Path | None:
+    value = os.environ.get("APPDATA")
+    return Path(value) if value else None
+
+
+def _skin_offer(lang: str) -> None:
+    """After a save: look for the player's Minecraft, say what is there and
+    offer to put the skin in the official launcher's library (one click from
+    "Usar"). Nothing is written here: only the card's "Colocar" writes."""
+    t = skin_install.texts(lang)
+    _UI.skin_state("looking", t["looking"])
+    time.sleep(SKIN_LOOK_S)
+    appdata = _appdata()
+    found = skin_install.find_installs(appdata) if appdata is not None else {}
+    telemetry("  [skin] achei: " + ", ".join(k for k in ("java", "bedrock", "tlauncher") if found.get(k)))
+    front = game_context.minecraft_front()  # where the player plays: that one first (owner, 2026-12-03)
+    telemetry(f"  [skin] jogando por: {front or '?'}")
+    if found.get("java") and found.get("library") is not None:
+        text = skin_install.offer_text(found, front, lang)
+        _UI.skin_state("offer", text, buttons=[t["add"], t["skip"]])
+        return
+    model = _SKIN_SAVED.get("model", "classic")
+    if front:
+        _UI.skin_state("steps", skin_install.no_library_text(found, front, model, lang))
+        return
+    others = skin_install.other_steps(found, lang, skip=game_context.minecraft_front())
+    _UI.skin_state("steps", (t["none"] + "\n" + others) if others else skin_save.steps(Path("."), model, lang))
+
+
+def _pending_dir() -> Path:
+    from client import config as _config  # read at call time (a test points APPDATA at a scratch folder)
+
+    return _config.USER_SETTINGS_DIR
+
+
+def _launcher_watch(remind, clock=time.monotonic):
+    """`running()` for WaitForLauncher that also reminds the player (owner,
+    2026-12-03: they may forget): when the Minecraft game closes and the
+    launcher is still open, and once more REMIND_AGAIN_S later if nothing
+    changed; REMIND_MAX in all (a reminder at start counts, see `told`)."""
+    st = {"game": None, "since": 0.0, "told": 0}
+
+    def tell() -> None:
+        if st["told"] < REMIND_MAX:
+            st["told"] += 1
+            remind()
+
+    def running() -> bool:
+        if not skin_install.launcher_running():
+            return False
+        game = skin_install.minecraft_game_open()
+        now = clock()
+        if game:
+            st["since"] = 0.0
+        elif st["game"]:  # the game just closed, the launcher is still open: the moment to say it
+            tell()
+            st["since"] = now
+        elif not st["since"]:
+            st["since"] = now  # out of the game from the start: the clock for the next one starts
+        elif now - st["since"] >= REMIND_AGAIN_S:
+            tell()
+            st["since"] = now
+        st["game"] = game
+        return True
+
+    running.state = st  # the start reminder counts against REMIND_MAX
+    return running
+
+
+def _wait_for_launcher(kind: str, job: dict, act, on_end, at: float | None = None, remind=None,
+                       remind_now: bool = False) -> None:
+    """Keep `job` (written to disk first) and call `act()` the moment the
+    Minecraft Launcher is closed (skin_install.WaitForLauncher); `on_end(outcome)`
+    after, with "done", "cancelled" or "expired". `at`: when the yes was given
+    (a resumed job keeps its own), so the 6 h limit counts from the yes."""
+    old = _WAITS.get(kind)
+    if old is not None:
+        old.cancel()  # one waiting yes per kind: the newest
+    at = time.time() if at is None else at
+    try:
+        pending_writes.put(_pending_dir(), kind, job, now=at)
+    except OSError as exc:
+        telemetry(f"  [{kind}] não guardei a espera: {type(exc).__name__}")  # still kept while Ombri runs
+    left = max(0.0, skin_install.WAIT_MAX_S - (time.time() - at))
+    watch = _launcher_watch(remind or (lambda: None))
+    if remind is not None and remind_now and skin_install.launcher_running():  # closed: done at once, no nudge
+        watch.state["told"] += 1
+        remind()
+    w = skin_install.WaitForLauncher(act, running=watch, max_wait=left)
+    _WAITS[kind] = w
+
+    def run() -> None:
+        outcome = w.run()
+        if _WAITS.get(kind) is w:  # not replaced by a newer yes meanwhile
+            _WAITS[kind] = None
+            if outcome != "cancelled":
+                pending_writes.drop(_pending_dir(), kind)
+        telemetry(f"  [{kind}] espera: {outcome}")
+        on_end(outcome)
+
+    threading.Thread(target=run, daemon=True, name=f"{kind}-wait").start()
+
+
+def _cancel_wait(kind: str) -> bool:
+    """The player's "Cancelar": forget the kept yes, here and on disk."""
+    w = _WAITS.get(kind)
+    if w is None:
+        return False
+    w.cancel()
+    _WAITS[kind] = None
+    pending_writes.drop(_pending_dir(), kind)
+    return True
+
+
+def _resume_pending_writes() -> None:
+    """At start: a yes kept from the last run (Ombri was closed before the
+    launcher). Still inside its 6 h, it waits again (or is done at once, the
+    launcher being closed); past them, the skin offer comes back and the mods
+    line says so. Nothing is written without that earlier yes."""
+    try:
+        jobs = pending_writes.load(_pending_dir())
+    except OSError:
+        return
+    lang = voices.get(_voice).language
+    skin = jobs.get("skin")
+    if skin is not None:
+        try:
+            skin_save.check_png(skin.get("png") or "")
+            ok = True
+        except (ValueError, TypeError):
+            ok = False
+        if not ok:
+            pending_writes.drop(_pending_dir(), "skin")
+        else:
+            _SKIN_SAVED.clear()
+            _SKIN_SAVED.update({k: skin.get(k, "") for k in ("png", "name", "model", "launcher", "path")})
+            t = skin_install.texts(lang)
+            if pending_writes.age(skin) >= skin_install.WAIT_MAX_S:
+                pending_writes.drop(_pending_dir(), "skin")
+                _UI.skin_state("offer", t["wait_expired"], buttons=[t["add"], t["skip"]])
+            else:
+                telemetry("  [skin] espera retomada")
+                _skin_keep(dict(_SKIN_SAVED), lang, at=float(skin["at"]))
+    fab = jobs.get("fabric")
+    if fab is not None:
+        mt = mod_install.TEXTS.get(lang) or mod_install.TEXTS["pt"]
+        if pending_writes.age(fab) >= skin_install.WAIT_MAX_S:
+            pending_writes.drop(_pending_dir(), "fabric")
+            _UI.mods_state("failed", mt["fabric_wait_expired"])
+        else:
+            telemetry("  [mods] espera do Fabric retomada")
+            _fabric_keep(str(fab.get("root") or ""), str(fab.get("game_version") or ""), lang, at=float(fab["at"]))
+
+
+def _skin_add() -> None:
+    """The card's "Colocar": the clear yes. With the launcher open (it would
+    write its own copy over this one) the yes is kept and done the moment the
+    launcher closes (skin_install.WaitForLauncher, owner 2026-12-03)."""
+    lang = voices.get(_voice).language
+    t = skin_install.texts(lang)
+    appdata = _appdata()
+    found = skin_install.find_installs(appdata) if appdata is not None else {}
+    if not _SKIN_SAVED.get("png") or found.get("library") is None:
+        _UI.skin_state("result_failed", t["failed"])
+        return
+    skin = dict(_SKIN_SAVED)  # this skin, even if another one is saved meanwhile
+    if not skin_install.launcher_running():
+        _skin_write(skin, lang)
+        return
+    telemetry("  [skin] launcher aberto: coloco quando fechar")
+    _skin_keep(skin, lang)
+
+
+def _skin_keep(skin: dict, lang: str, at: float | None = None) -> None:
+    """The waiting card, and the kept yes (on disk too: closing Ombri keeps it).
+    Resumed at start (`at` given): a reminder in the tray at once, the chat
+    having lost its card; then reminders when the game closes (_launcher_watch)."""
+    t = skin_install.texts(lang)
+    _UI.skin_state("waiting", t["wait"] + "\n" + t["waiting"], buttons=[t["cancel"]])
+    job = {k: skin.get(k, "") for k in ("png", "name", "model", "launcher", "path")}
+
+    name = skin.get("name") or "skin"
+
+    def end(outcome: str) -> None:
+        if outcome == "expired":
+            _UI.skin_state("offer", t["wait_expired"], buttons=[t["add"], t["skip"]])
+            _UI.remind(t["remind_expired"].format(name=name))
+
+    _wait_for_launcher("skin", job, lambda: _skin_write(skin, lang), end, at=at,
+                       remind=lambda: _UI.remind(t["remind"].format(name=name)), remind_now=at is not None)
+
+
+def _skin_write(skin: dict, lang: str) -> None:
+    """Put `skin` in the launcher's library now (the launcher was checked
+    closed just before), then say what happened."""
+    t = skin_install.texts(lang)
+    appdata = _appdata()
+    found = skin_install.find_installs(appdata) if appdata is not None else {}
+    if found.get("library") is None or skin_install.launcher_running():
+        _UI.skin_state("result_failed", t["failed"])
+        _NOTICES.post("task_launcher_failed")
+        return
+    try:
+        png = skin_save.check_png(skin["png"])
+        thumb = base64.b64decode(skin.get("launcher") or "", validate=True) or None
+        result = skin_install.add_to_library(found["library"], png, skin.get("name") or "Ombri",
+                                             skin.get("model") == "slim", thumb)
+    except (ValueError, KeyError, skin_install.LibraryError) as exc:
+        telemetry(f"  [skin] não coloquei no launcher: {exc}")
+        _UI.skin_state("result_failed", t["failed"])
+        _NOTICES.post("task_launcher_failed")
+        return
+    telemetry(f"  [skin] launcher: {result}")
+    text = t["added"].format(name=skin.get("name") or "skin") if result == "added" else t["already"]
+    others = skin_install.other_steps(found, lang, skip=game_context.minecraft_front())
+    _UI.skin_state("added", text + ("\n" + others if others else ""))
+    _NOTICES.post("task_skin_added")
+
+
+def _skin_skip() -> None:
+    """"Agora não" on the offer, or "Cancelar" on a waiting yes."""
+    lang = voices.get(_voice).language
+    t = skin_install.texts(lang)
+    if _cancel_wait("skin"):
+        _UI.skin_state("skipped", t["wait_cancelled"])
+        return
+    appdata = _appdata()
+    found = skin_install.find_installs(appdata) if appdata is not None else {}
+    others = skin_install.other_steps(found, lang, skip=game_context.minecraft_front())
+    _UI.skin_state("skipped", t["skipped"] + ("\n" + others if others else ""))
+
+
+def _apply_mods_message(body: dict) -> None:
+    """A `mods` message from the server (inside an ask turn): a plan or
+    choices to show, or the player's answer to them ("install" after a clear
+    yes, "cancel"). The game folder is the one read when the plan came."""
+    op = body.get("op")
+    items = [i for i in body.get("items") or [] if isinstance(i, dict)]
+    if op in ("plan", "choices") and items:
+        game_dir, launcher = game_context.java_install_target()
+        with _MODS_LOCK:
+            _MODS.update(op=op, items=items[:3], at=time.monotonic(), game_dir=game_dir, launcher=launcher)
+        telemetry(f"  [mods] {op} · " + " | ".join(f"{i.get('title')} ({len(i.get('files') or [])})" for i in items))
+        _UI.chat_mods(op, items[:3])
+    elif op == "install":
+        _mods_install(body.get("index"))
+    elif op == "cancel":
+        _mods_cancel()
+
+
+def _mods_cancel() -> None:
+    with _MODS_LOCK:
+        if _MODS["busy"]:
+            return
+        _MODS.update(op=None, items=[])
+    _UI.mods_state("cancelled")
+
+
+def _mods_install(index) -> None:
+    """The yes: install the shown plan number `index` on its own thread."""
+    with _MODS_LOCK:
+        if _MODS["busy"] or _MODS["op"] not in ("plan", "choices"):
+            return
+        try:
+            plan = _MODS["items"][int(index or 0)]
+        except (TypeError, ValueError, IndexError):
+            return
+        game_dir, launcher = _MODS["game_dir"], _MODS["launcher"]
+        _MODS.update(busy=True)
+    lang = voices.get(_voice).language
+    _UI.mods_state("installing")
+
+    def work() -> None:
+        try:
+            if not game_dir:
+                raise mod_install.InstallError("no game folder")
+            res = mod_install.install(plan, game_dir, launcher, launcher_open=skin_install.launcher_running())
+            telemetry(f"  [mods] instalado {len(res.written)} · reinstalado {len(res.reinstalled)} · "
+                      f"já tinha {len(res.already)} · "
+                      f"movido {len(res.moved)} · falhou {len(res.failed)}"
+                      + (" · Fabric espera o launcher fechar" if res.fabric_wait else ""))
+            ok = bool(res.written or res.already or res.reinstalled or res.fabric)
+            _UI.mods_state("done" if ok else "failed", mod_install.summary(res, lang))
+            # nothing new written, nothing failed, no Fabric step: it was all there already
+            same = bool(res.already) and not (res.written or res.reinstalled or res.failed or res.fabric
+                                              or res.fabric_wait or res.fabric_steps)
+            redone = bool(res.reinstalled) and not res.failed
+            _NOTICES.post("task_install_already" if same else "task_reinstall_done" if redone
+                          else "task_install_done" if ok else "task_install_failed")
+            if res.fabric_wait and (res.written or res.already or res.reinstalled):
+                _fabric_keep(str(game_dir), res.game_version, lang)
+        except Exception as exc:  # noqa: BLE001 - nothing written on a refused plan; say so
+            telemetry(f"  [mods] recusado: {type(exc).__name__}")
+            _UI.mods_state("failed", mod_install.TEXTS.get(lang, mod_install.TEXTS["pt"])["failed"].format(
+                names=str(plan.get("title") or "")))
+            _NOTICES.post("task_install_failed")
+        finally:
+            with _MODS_LOCK:
+                _MODS.update(op=None, items=[], busy=False)
+
+    threading.Thread(target=work, name="mod-install", daemon=True).start()
+
+
+def _fabric_keep(root: str, game_version: str, lang: str, at: float | None = None) -> None:
+    """The mods are in; the official launcher was open, so its Fabric profile
+    is added the moment the launcher closes (it would write its own
+    launcher_profiles.json over ours). Kept on disk like a skin's yes."""
+    mt = mod_install.TEXTS.get(lang) or mod_install.TEXTS["pt"]
+    result: dict = {}
+
+    def act() -> None:
+        try:
+            if skin_install.launcher_running():
+                raise mod_install.InstallError("launcher open")
+            result["id"] = mod_install.setup_fabric(Path(root), game_version)
+        except Exception as exc:  # noqa: BLE001 - nothing half-written: setup_fabric swaps the file in whole
+            telemetry(f"  [mods] Fabric não coloquei: {type(exc).__name__}")
+
+    def end(outcome: str) -> None:
+        if outcome == "done":
+            if result.get("id"):
+                telemetry(f"  [mods] Fabric no launcher: {result['id']}")
+                _UI.mods_state("done", mt["fabric_added"].format(mc=game_version))
+                _NOTICES.post("task_fabric_added")
+            else:
+                _UI.mods_state("failed", mt["fabric_wait_failed"])
+                _NOTICES.post("task_launcher_failed")
+        elif outcome == "expired":
+            _UI.mods_state("failed", mt["fabric_wait_expired"])
+
+    _wait_for_launcher("fabric", {"root": root, "game_version": game_version}, act, end, at=at,
+                       remind=lambda: _UI.remind(mt["fabric_remind"].format(mc=game_version)),
+                       remind_now=at is not None)
+
+
 def _apply_visual_message(body: dict) -> None:
     """A `visual` message from the server (inside an ask turn): pictures for
     the in-game pane, or a command on it. The pane keeps the state and
@@ -1078,6 +1553,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
     settings = load_client_settings()  # the first-launch window also picks the voice
     _set_voice(settings.voice)
     _start_ui(settings)
+    _resume_pending_writes()  # a yes kept from the last run (the launcher was still open)
     play_history.start()
     print(t("connecting", url=settings.server_url))
     offline_told = False
@@ -1236,6 +1712,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         elif no_game:
             game = ""  # the wait below still leaves as soon as a game is detected
         else:
+            asked_already = ask_game_now  # the probe below said the question needs a game
             if ask_game_now:
                 ask_game_now = False
                 found, fired = None, manager
@@ -1257,7 +1734,11 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             elif _VOICE is not None and fired is _VOICE.guide:
                 _guide_by_voice(_VOICE.guide.take_command())  # the pane moved (or closed); no game, no turn
                 continue
-            elif _VOICE is not None and fired is _VOICE.wake and session.supports("report_without_game"):
+            elif ((_VOICE is not None and fired is _VOICE.wake) or (fired is not remember_manager and not asked_already)) \
+                    and session.supports("report_without_game"):
+                # F8 / the pad / "Ei Ombri" with no game: the question goes first. A report or
+                # a skin needs no game (adding a skin needs the launcher CLOSED, owner 2026-12-03);
+                # anything else comes back "need_game" and the next pass asks which game.
                 report_probe = True
                 pending_fired = fired
                 game = ""
@@ -1319,26 +1800,31 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         elif pending_fired is not None:
             scene, fired = "", pending_fired
             pending_fired = None
-            if fired is not _CHAT:
+            if fired is not _CHAT and not report_probe:  # a no-game press is not an interruption
                 print(t("interrupted_note" if fired is remember_manager else "interrupted_ask"))
         else:
             scene, fired = prompt_scene(
-                all_triggers, scene_prompt,
+                all_triggers + [_NOTICES], scene_prompt,
                 game_changed=_foreground_game_changed, game_poll_seconds=settings.game_detect_poll_seconds,
             )
 
+        if fired is _NOTICES:
+            # a task ended while nothing was running: said now (a key during it is the next command)
+            pending_fired = _say_notices(barge)
+            continue
         probe_turn, report_probe = report_probe, False
         if fired is _CHAT.mic:
             fired = manager  # the chat's mic button: exactly an F8 press
         typed_chat = False  # this question was typed in the PC chat: shown, not spoken
+        typed_screen = False  # ...with the screen: the chat's "O que tem na minha tela?" (painting.md §2)
         if fired is _CHAT:
-            message = _CHAT.take()
+            message = _CHAT.take_turn()
             if message is None:
                 continue
             if _PAUSED.is_set():
                 _UI.chat_done("cancelled")
                 continue
-            text, remember = message
+            text, remember, typed_screen = message
             if remember:
                 if not game:
                     _UI.chat_done("no_game")  # a note belongs to a game
@@ -1437,7 +1923,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 # start then; the turn uses them only if the final words are the same.
                 speculator = session.speculator(
                     turn_id, game, controls=controls, shows_cards=True, guide=_guide_field(),
-                    game_context=_game_context_field(game), visual=_visual_field(),
+                    game_context=_game_context_field(game), visual=_visual_field(), mods=_mods_field(), skin=_skin_field(),
                     no_screen_reason=no_screen_reason if screenshot is None else "")
                 # a second press (F8, the pad, the chat's mic) ends the take now (speed step 4a)
                 wav = _record(settings, live, on_speech=_speech_heard(early), finish=_finish_on_press(press_enders),
@@ -1459,6 +1945,11 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 question_text = _prompt(t("question_prompt"))
         else:
             question_text = scene
+            if typed_screen:  # the typed question asks about the screen: the same capture as a key press
+                print(t("capturing"))
+                screenshot, no_screen_reason = _capture_for_turn(settings)
+                if screenshot is not None:
+                    _UI.chat_stage("screen")
         if spoken_text:
             question_text = spoken_text
 
@@ -1523,7 +2014,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             print(t("you_asked", question=question))
             if scene_text:
                 print(t("scene_detected", scene=scene_text))
-            _UI.chat_question(question, game)  # the window's Chat view (memory only there)
+            _UI.chat_question(question, game, turn_id)  # the window's Chat view (memory only there)
 
         def on_text(piece: str) -> None:
             nonlocal answer_shown, t_first_heard
@@ -1580,6 +2071,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 guide=_guide_field(), on_guide=_apply_guide_message,
                 game_context=_game_context_field(game),
                 visual=_visual_field(), on_visual=_apply_visual_message,
+                mods=_mods_field(), on_mods=_apply_mods_message,
+                skin=_skin_field(), on_skin=_apply_skin_message,
+                on_detail=_UI.chat_stage,  # "skin_draw" / "skin_review" / "skin_edit": the chat's work phrases
                 early_frame=early,
             )
         except ServerError as exc:
@@ -1696,6 +2190,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             # other silent reason" - found on a live pass where the tester
             # couldn't tell why a reply had no voice.
             print(t("voice_failed", error=tts_error))
+        if pending_fired is None and _NOTICES.pressed():
+            # a task ended during this turn: said at the end of the answer, before the follow-up window
+            pending_fired = _say_notices(barge)
         follow_seconds = load_follow_up_seconds()
         if (follow_seconds > 0 and pending_fired is None and outcome in FOLLOW_UP_OUTCOMES
                 and not typed_chat and not result.get("interrupted") and not _PAUSED.is_set()):
@@ -1821,6 +2318,19 @@ def _on_ui_command(cmd: str) -> None:
         _guide_command(cmd)  # the Build pane (client/gui/build_pane.py)
     elif cmd.startswith(("pane_state:", "pane_hidden:")):
         _pane_command(cmd)  # the in-game pane (client/gui/game_pane.py)
+    elif cmd.startswith("mods_install:"):
+        _mods_install(cmd.removeprefix("mods_install:"))  # the card's own button: a clear yes
+    elif cmd == "mods_cancel":
+        _mods_cancel()
+    elif cmd == "skin_save":
+        _skin_save()  # the skin card's own button
+    elif cmd == "skin_add":
+        _skin_add()  # "Colocar": the clear yes (principle 3)
+    elif cmd == "skin_skip":
+        _skin_skip()
+    elif cmd.startswith("rate:"):
+        tid, _, value = cmd.removeprefix("rate:").rpartition(":")
+        _rate_answer(tid, value)
 
 
 def _after_pick(detected: str | None, pick_shadow: str | None) -> tuple[str | None, str | None]:
@@ -1848,6 +2358,28 @@ def _games_command() -> None:
         _UI.games(games)
 
     threading.Thread(target=work, name="games-list", daemon=True).start()
+
+
+def _rate_answer(turn_id: str, value: str) -> None:
+    """A chat turn's 👍 / 👎 (server/feedback.py): REST on its own thread.
+    A failure is only logged - the buttons stay as the player left them."""
+    session = _SESSION
+    try:
+        rating = int(value)
+    except ValueError:
+        return
+    if session is None or not turn_id or rating not in (-1, 0, 1):
+        return
+
+    def work() -> None:
+        try:
+            kept = session.rate_answer(turn_id, rating)
+        except ServerError as exc:
+            telemetry(f"  (avaliação não enviada: {exc})")
+            return
+        telemetry(f"  [avaliação] {rating:+d}" + ("" if kept else " (o servidor não guardou)"))
+
+    threading.Thread(target=work, name="rate-answer", daemon=True).start()
 
 
 def _save_recap_card(offer_id: str) -> None:

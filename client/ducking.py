@@ -36,6 +36,11 @@ from pathlib import Path
 from client import config
 
 STATE_PATH = config.USER_SETTINGS_DIR / "ducked.json"
+# Settings' activity grid (painting.md §5): how many times a day the game went down,
+# the last DAYS_KEPT days, and the day duck_level was last saved. Counts only: no game,
+# no time of day, no question.
+DAYS_NAME = "duck_days.json"
+DAYS_KEPT = 30
 RESTORE_DELAY_SECONDS = 0.6  # back-to-back lines (filler -> answer -> "Anotado") don't pump the volume
 _TOLERANCE = 0.02  # "still where we put it"
 _OWN_EXES = {"python.exe", "pythonw.exe", "ombri.exe"}
@@ -167,6 +172,7 @@ class GameDucker:
         for _, vol, _, to in targets:
             vol.SetMasterVolume(to, None)
         self._ducked, self._ducked_exe = targets, exe
+        count_day(self.state_path.with_name(DAYS_NAME))
 
     def _restore(self) -> None:
         for _, vol, original, to in self._ducked:
@@ -214,3 +220,76 @@ class GameDucker:
             self.state_path.unlink()
         except OSError:
             pass
+
+
+def _days_path() -> Path:
+    """Resolved at call time (never an import-time default): a harness that
+    points the settings folder at a scratch one gets the scratch file."""
+    return config.USER_SETTINGS_DIR / DAYS_NAME
+
+
+_days_lock = threading.Lock()  # the ducker's thread counts, the settings view marks: one writer at a time
+
+
+def _read_days(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_days(path: Path, data: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def count_day(path: Path | None = None, now: float | None = None) -> None:
+    """One more time the game went down today. Never raises."""
+    try:
+        path = path or _days_path()
+        now = time.time() if now is None else now
+        with _days_lock:
+            data = _read_days(path)
+            days = data.get("days") if isinstance(data.get("days"), dict) else {}
+            today = time.strftime("%Y-%m-%d", time.localtime(now))
+            days[today] = int(days.get(today, 0)) + 1
+            oldest = time.strftime("%Y-%m-%d", time.localtime(now - DAYS_KEPT * 86400))
+            data["days"] = {d: n for d, n in days.items() if d > oldest}
+            _write_days(path, data)
+    except Exception:  # noqa: BLE001 - a missed count is nothing
+        pass
+
+
+def daily_counts(n: int = DAYS_KEPT, path: Path | None = None, now: float | None = None) -> list[int]:
+    """The last `n` days' counts, oldest first (today last)."""
+    path = path or _days_path()
+    now = time.time() if now is None else now
+    days = _read_days(path).get("days") or {}
+    out = []
+    for i in range(n - 1, -1, -1):
+        d = time.strftime("%Y-%m-%d", time.localtime(now - i * 86400))
+        try:
+            out.append(int(days.get(d, 0)))
+        except (TypeError, ValueError):
+            out.append(0)
+    return out
+
+
+def mark_adjusted(path: Path | None = None, now: float | None = None) -> None:
+    """The day the player last saved a new duck level ("Último ajuste")."""
+    path = path or _days_path()
+    with _days_lock:
+        data = _read_days(path)
+        data["adjusted"] = int(time.time() if now is None else now)
+        _write_days(path, data)
+
+
+def last_adjusted(path: Path | None = None) -> int:
+    try:
+        return int(_read_days(path or _days_path()).get("adjusted") or 0)
+    except (TypeError, ValueError):
+        return 0

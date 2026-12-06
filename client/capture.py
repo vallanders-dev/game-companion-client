@@ -167,6 +167,22 @@ def capture_screenshot_jpeg(max_width: int = _MAX_WIDTH, region: dict | None = N
 OWN_WINDOW_PIDS: set[int] = set()
 
 
+def _is_video_window(hwnd) -> bool:
+    """The in-game pane's YouTube player (client/video_player.py): an Edge
+    window, another process - psutil is not in the client's requirements, so
+    it is found by its own title, not as a child of the UI process. A video
+    frame must never reach the model as if it were the game."""
+    try:
+        import win32gui
+
+        if win32gui.GetClassName(hwnd) != "Chrome_WidgetWin_1":
+            return False
+        title = win32gui.GetWindowText(hwnd)
+    except Exception:  # noqa: BLE001
+        return False
+    return title.startswith("Ombri video") or "ombri-player.html" in title
+
+
 def own_window_rects() -> list[dict]:
     """Screen rects of every visible, non-minimized top-level window of
     Ombri's own processes."""
@@ -189,7 +205,7 @@ def own_window_rects() -> list[dict]:
         def visit(hwnd, _):
             if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd):
                 _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                if pid in pids:
+                if pid in pids or _is_video_window(hwnd):
                     r = _window_bounds(hwnd)
                     if r:
                         rects.append(r)

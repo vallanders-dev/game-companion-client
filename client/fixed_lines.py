@@ -45,8 +45,8 @@ WAIT_LINE_COOLDOWN = 60.0
 
 TEXTS: dict[str, dict[str, str]] = {
     "pt": {
-        "cap_reached": "O limite diário de chamadas do teste foi atingido. "
-                       "Amanhã ele reseta sozinho; até lá eu não consigo responder.",
+        "cap_reached": "Seus usos de hoje acabaram. "
+                       "Amanhã eles voltam sozinhos; até lá eu não consigo responder.",
         "game_ask": "Não identifiquei o jogo automaticamente. Qual jogo você está jogando?",
         "game_reask": "Não reconheci. Qual jogo você está jogando?",
         "game_unresolved": "Não consegui identificar o jogo por voz. Aperte F8 ou F6 pra tentar de novo.",
@@ -70,12 +70,21 @@ TEXTS: dict[str, dict[str, str]] = {
         # A second copy of the client (both would hear every key press and
         # answer twice - seen with the first tester).
         "already_running": "Eu já estou rodando em outra janela. Feche aquela antes de me abrir de novo.",
+        # A task Ombri started ended while the player played (client/task_notices.py, owner 2026-12-04):
+        # said at once, or right after the answer in progress. The names stay in the chat card.
+        "task_install_done": "Pronto: terminei a instalação. Os detalhes estão no chat.",
+        "task_install_already": "Já estava instalado: não precisei mudar nada. Os detalhes estão no chat.",
+        "task_reinstall_done": "Pronto: reinstalei com uma cópia nova. Os detalhes estão no chat.",
+        "task_install_failed": "A instalação não deu certo. Deixei o motivo no chat.",
+        "task_fabric_added": "Pronto: o perfil Fabric já está no seu launcher. É só abrir o jogo por ele.",
+        "task_skin_added": "Pronto: a skin já está no seu launcher.",
+        "task_launcher_failed": "Não consegui colocar no seu launcher. Deixei o motivo no chat.",
         # Played by the settings window's "Ouvir" button.
         "sample": "Oi! Eu sou o Ombri. É só apertar F8 e me perguntar o que quiser sobre o seu jogo.",
     },
     "en": {
-        "cap_reached": "The test's daily call limit has been reached. "
-                       "It resets by itself tomorrow; until then I can't answer.",
+        "cap_reached": "You're out of uses for today. "
+                       "They come back by themselves tomorrow; until then I can't answer.",
         "game_ask": "I couldn't detect your game automatically. Which game are you playing?",
         "game_reask": "I didn't recognize that. Which game are you playing?",
         "game_unresolved": "I couldn't identify the game by voice. Press F8 or F6 to try again.",
@@ -90,6 +99,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show the panel over it. "
                            "In windowed or borderless fullscreen it shows up.",
         "already_running": "I'm already open in another window. Close that one before opening me again.",
+        "task_install_done": "Done: the install is finished. The details are in the chat.",
+        "task_install_already": "It was already installed, so I didn't change anything. The details are in the chat.",
+        "task_reinstall_done": "Done: I reinstalled it with a fresh copy. The details are in the chat.",
+        "task_install_failed": "The install didn't work. I left the reason in the chat.",
+        "task_fabric_added": "Done: the Fabric profile is in your launcher now. Just start the game with it.",
+        "task_skin_added": "Done: the skin is in your launcher now.",
+        "task_launcher_failed": "I couldn't add it to your launcher. I left the reason in the chat.",
         "sample": "Hey! I'm Ombri. Just press F8 and ask me anything about your game.",
     },
     # Spanish: neutral Latin American "tú" (docs/spanish.md §5); the spoken
@@ -97,8 +113,8 @@ TEXTS: dict[str, dict[str, str]] = {
     # owner (server/tools/bake_fixed_audio.py); until then a line prints and
     # the stop tone plays in its place (client/fixed_audio.py).
     "es": {
-        "cap_reached": "Se alcanzó el límite diario de llamadas de la prueba. "
-                       "Mañana se reinicia solo; hasta entonces no puedo responder.",
+        "cap_reached": "Se acabaron tus usos de hoy. "
+                       "Mañana vuelven solos; hasta entonces no puedo responder.",
         "game_ask": "No identifiqué el juego automáticamente. ¿Qué juego estás jugando?",
         "game_reask": "No lo reconocí. ¿Qué juego estás jugando?",
         "game_unresolved": "No pude identificar el juego por voz. Presiona F8 o F6 para intentarlo de nuevo.",
@@ -113,6 +129,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "pane_fullscreen": "El juego está en pantalla completa exclusiva, así que Windows no me deja mostrar el panel "
                            "encima. En ventana o pantalla completa sin bordes sí aparece.",
         "already_running": "Ya estoy abierto en otra ventana. Cierra esa antes de abrirme de nuevo.",
+        "task_install_done": "Listo: terminé la instalación. Los detalles están en el chat.",
+        "task_install_already": "Ya estaba instalado: no tuve que cambiar nada. Los detalles están en el chat.",
+        "task_reinstall_done": "Listo: lo reinstalé con una copia nueva. Los detalles están en el chat.",
+        "task_install_failed": "La instalación no funcionó. Dejé el motivo en el chat.",
+        "task_fabric_added": "Listo: el perfil de Fabric ya está en tu launcher. Solo abre el juego con él.",
+        "task_skin_added": "Listo: la skin ya está en tu launcher.",
+        "task_launcher_failed": "No pude ponerlo en tu launcher. Dejé el motivo en el chat.",
         "sample": "¡Hola! Soy Ombri. Solo presiona F8 y pregúntame lo que quieras sobre tu juego.",
     },
 }

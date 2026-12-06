@@ -46,6 +46,13 @@ SEEN_GAP_SECONDS = 120     # two sightings further apart than this aren't one se
 SEEN_TICK_SECONDS = 5      # main.py may report every poll; one count per 5 s is plenty
 SEEN_SAVE_SECONDS = 60
 SEEN_MAX = 200
+# The play report (painting.md §3, 2026-12-02): minutes per game per day, kept on this PC
+# only, in play_seen.json under DAYS_KEY, for the last DAYS_KEPT days. Drawn on the client;
+# nothing of it goes to the server. "Esconder" writes only HIDDEN_NAME.
+DAYS_KEY = "_days"
+DAYS_KEPT = 60
+HIDDEN_NAME = "report_hidden.json"   # next to settings.json, resolved at call time
+REPORT_TOP = 5            # games named in the report; the rest are "Outros"
 
 # (publisher folder under AppData\LocalLow, game folder) -> the game's name as
 # client/game_aliases.json writes it, so Ombri's own sightings merge with it.
@@ -251,6 +258,8 @@ def seen_games(data: dict | None = None) -> list[dict]:
     data = _load_seen() if data is None else data
     out = []
     for name, rec in data.items():
+        if name == DAYS_KEY:
+            continue
         if isinstance(name, str) and name.strip() and isinstance(rec, dict):
             try:
                 out.append({"name": name, "last": int(rec.get("last", 0)),
@@ -288,7 +297,9 @@ def _seen(game: str | None, now: float, path: Path | None) -> None:
             st["data"] = _load_seen(path)
         rec = st["data"].setdefault(game, {"last": 0, "minutes": 0.0})
         if st["game"] == game and 0 < now - st["at"] <= SEEN_GAP_SECONDS:
-            rec["minutes"] = float(rec.get("minutes", 0)) + (now - st["at"]) / 60.0
+            gained = (now - st["at"]) / 60.0
+            rec["minutes"] = float(rec.get("minutes", 0)) + gained
+            _add_day(st["data"], game, gained, now)
         rec["last"] = int(now)
         st["game"], st["at"] = game, now
         if now - st["saved"] >= SEEN_SAVE_SECONDS:
@@ -296,15 +307,117 @@ def _seen(game: str | None, now: float, path: Path | None) -> None:
             _save_seen(st["data"], path or SEEN_PATH)
 
 
+def _add_day(data: dict, game: str, minutes: float, now: float) -> None:
+    """`minutes` of `game` on the local day of `now`, in the daily log."""
+    days = data.get(DAYS_KEY)
+    if not isinstance(days, dict):
+        days = data[DAYS_KEY] = {}
+    day = days.setdefault(time.strftime("%Y-%m-%d", time.localtime(now)), {})
+    day[game] = round(float(day.get(game, 0)) + minutes, 2)
+
+
+def _prune_days(data: dict, now: float) -> None:
+    days = data.get(DAYS_KEY)
+    if not isinstance(days, dict):
+        return
+    oldest = time.strftime("%Y-%m-%d", time.localtime(now - DAYS_KEPT * 86400))
+    for d in [d for d in days if not isinstance(d, str) or d < oldest]:
+        del days[d]
+
+
 def _save_seen(data: dict, path: Path) -> None:
-    if len(data) > SEEN_MAX:
-        for name in sorted(data, key=lambda n: data[n].get("last", 0))[:len(data) - SEEN_MAX]:
+    _prune_days(data, time.time())
+    games = [n for n in data if n != DAYS_KEY]
+    if len(games) > SEEN_MAX:
+        for name in sorted(games, key=lambda n: data[n].get("last", 0))[:len(games) - SEEN_MAX]:
             del data[name]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
+
+
+def daily_log(path: Path | None = None) -> dict:
+    """{"YYYY-MM-DD": {game: minutes}} - what Ombri saw in front, per day. The
+    copy in memory when there is one (it is saved once a minute)."""
+    with _seen_lock:
+        data = _seen_state["data"] if path is None and _seen_state["data"] is not None else None
+        if data is not None:
+            days = data.get(DAYS_KEY)
+            return json.loads(json.dumps(days)) if isinstance(days, dict) else {}
+    days = _load_seen(path).get(DAYS_KEY)
+    return days if isinstance(days, dict) else {}
+
+
+def _hidden_path() -> Path:
+    from client import config
+    return config.USER_SETTINGS_DIR / HIDDEN_NAME
+
+
+def hidden_games(path: Path | None = None) -> list[str]:
+    try:
+        data = json.loads((path or _hidden_path()).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(g) for g in data.get("hidden_games", [])] if isinstance(data, dict) else []
+
+
+def hide_game(name: str, path: Path | None = None) -> bool:
+    """"Esconder" in the report: the game leaves the report. Only this list is
+    written - no minutes are deleted, nothing is sent."""
+    target = path or _hidden_path()
+    games = hidden_games(target)
+    if name in games:
+        return True
+    games.append(name)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"hidden_games": games}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def period_report(days: int, now: float | None = None, log: dict | None = None,
+                  hidden: list[str] | None = None) -> dict:
+    """The play report's numbers for the last `days` days (7 or 30), from the
+    daily log only (Steam's hours can't be split by day). `games`: top
+    REPORT_TOP by minutes, then "Outros" (name None). `peak`: the fullest
+    `days`-long stretch in the last DAYS_KEPT days, never under `played`."""
+    now = time.time() if now is None else now
+    log = daily_log() if log is None else log
+    hidden = set(hidden_games() if hidden is None else hidden)
+    today = time.localtime(now)
+    base = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 12, 0, 0, 0, 0, -1))
+    keys = [time.strftime("%Y-%m-%d", time.localtime(base - i * 86400)) for i in range(DAYS_KEPT)]
+
+    def minutes_of(day: str) -> dict:
+        rec = log.get(day)
+        if not isinstance(rec, dict):
+            return {}
+        out = {}
+        for g, m in rec.items():
+            try:
+                if g not in hidden and float(m) > 0:
+                    out[g] = float(m)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    per_day = [sum(minutes_of(k).values()) for k in keys]   # newest first
+    totals: dict[str, float] = {}
+    for k in keys[:days]:
+        for g, m in minutes_of(k).items():
+            totals[g] = totals.get(g, 0.0) + m
+    played = sum(totals.values())
+    peak = max([sum(per_day[i:i + days]) for i in range(0, max(1, DAYS_KEPT - days + 1))] + [played])
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)
+    games = [{"name": g, "minutes": round(m)} for g, m in ranked[:REPORT_TOP]]
+    rest = sum(m for _g, m in ranked[REPORT_TOP:])
+    if rest >= 1:
+        games.append({"name": None, "minutes": round(rest)})
+    return {"days": days, "played": round(played), "peak": round(peak), "games": games}
 
 
 def merge_games(rows: list[dict]) -> list[dict]:

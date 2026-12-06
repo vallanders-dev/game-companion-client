@@ -51,6 +51,13 @@ class ChatInbox:
 
     def take(self) -> tuple[str, bool] | None:
         """(text, remember) of the oldest typed message, or None."""
+        got = self.take_turn()
+        return None if got is None else (got[0], got[1])
+
+    def take_turn(self) -> tuple[str, bool, bool] | None:
+        """(text, remember, screen) of the oldest typed message, or None.
+        `screen`: the chat's "O que tem na minha tela?" (painting.md §2) - the
+        turn captures the game window like a key press does."""
         with self._lock:
             return self._messages.popleft() if self._messages else None
 
@@ -79,7 +86,8 @@ class ChatInbox:
                 body = json.loads(cmd.removeprefix("chat_send:"))
             except ValueError:
                 return True
-            if isinstance(body, dict) and not self.put(str(body.get("text") or ""), bool(body.get("remember"))):
+            if isinstance(body, dict) and not self.put(str(body.get("text") or ""), bool(body.get("remember")),
+                                                       screen=body.get("screen") is True):
                 if self.on_dropped is not None:
                     self.on_dropped()
             return True
@@ -91,12 +99,12 @@ class ChatInbox:
             return True
         return False
 
-    def put(self, text: str, remember: bool = False) -> bool:
+    def put(self, text: str, remember: bool = False, screen: bool = False) -> bool:
         text = " ".join(text.split())[:MESSAGE_MAX]
         if not text:
             return False
         with self._lock:
             if len(self._messages) >= QUEUE_MAX:
                 return False
-            self._messages.append((text, remember))
+            self._messages.append((text, remember, bool(screen) and not remember))
         return True

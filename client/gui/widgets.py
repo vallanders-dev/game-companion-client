@@ -5,6 +5,8 @@ stroke icons. Split out of main_window.py on 2026-11-21 so the Chat view
 use the same look without importing the window that contains them."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QLabel
@@ -26,6 +28,29 @@ CHIP_TEXT = "#C9CDD4"
 ACCENT = "#FF6B4A"
 OK_GREEN = "#5B7CFF"    # connected: the palette's blue (2026-11-19, was green)
 WARN_AMBER = "#FF6B4A"  # offline: coral (was amber)
+
+# -- painting.md §0 tokens (2026-12-02): take values from these, not literals ------------
+S1, S2, S3, S4, S5, S6 = 4, 8, 12, 16, 24, 32          # spacing: one scale, nothing off it
+R_SM, R_MD, R_LG, R_PILL = 8, 12, 16, 999               # radii
+CHAT_BG = "#0E0F13"
+PANEL = "#16181E"
+HAIRLINE = "rgba(255,255,255,0.07)"
+HAIRLINE_HI = "rgba(255,255,255,0.13)"                  # hover
+CREAM = "#F3E9D7"                                       # markers on dark (volume grid)
+MAGENTA = "#E25DD0"                                     # thinking
+MARK_DISC = "#14161C"                                   # Ombri's mark, the run pill's ink
+GRAD = ("#FF8A5C", "#FF6B4A", "#E2503A")                # the site's --grad
+RUN_PILL = "#E7E9ED"                                    # the plan card's "Salvar"
+KEEP_BLUE = "#2F6BFF"                                   # the plan card's "Manter"
+
+
+def mix(a: str, b: str, k: float):
+    """The colour `k` of the way from hex `a` to hex `b` (a QColor)."""
+    from PySide6.QtGui import QColor as _Q
+    ca, cb = _Q(a), _Q(b)
+    k = max(0.0, min(1.0, k))
+    return _Q(round(ca.red() + (cb.red() - ca.red()) * k), round(ca.green() + (cb.green() - ca.green()) * k),
+              round(ca.blue() + (cb.blue() - ca.blue()) * k))
 
 QSS = f"""
 QWidget#root {{ background: {BG}; border-radius: {RADIUS}px; }}
@@ -51,7 +76,9 @@ QPushButton#danger:hover {{ background: #4A261E; }}
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 6px; margin: 0; }}
-QScrollBar::handle:vertical {{ background: {CONTROL}; border-radius: 3px; min-height: 24px; }}
+QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.10); border-radius: 3px; min-height: 24px; }}
+QScrollBar::handle:vertical:hover {{ background: rgba(255,255,255,0.22); }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QProgressBar {{ background: {CONTROL}; border: none; border-radius: 3px; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
@@ -84,7 +111,7 @@ QFrame#bubble {{ background: {CONTROL}; border-radius: 12px; }}
 QFrame#chatcard {{ background: #20242D; border-radius: 10px; border: 1px solid #2A2E38; }}
 QFrame#chatcard:hover {{ background: #262B35; border: 1px solid #3A3F4B; }}
 QFrame#thumb {{ background: #14161C; border-radius: 8px; }}
-QWidget#chatroot {{ background: #0E0F13; border-top-right-radius: {RADIUS}px; border-bottom-right-radius: {RADIUS}px; }}
+QWidget#chatroot {{ background: #0E0F13; border-bottom-right-radius: {RADIUS}px; }}
 QPushButton#tabbtn {{ background: transparent; color: {TEXT_3}; border: none; border-radius: 15px;
                       font-family: "{BODY_FAMILY}"; font-size: 13px; font-weight: 600; padding: 0 14px; }}
 QPushButton#tabbtn:hover {{ color: {TEXT_2}; }}
@@ -100,6 +127,15 @@ QPlainTextEdit#chatedit {{ background: transparent; color: {TEXT}; border: none;
 QLineEdit#chatsearch, QComboBox#chatcombo {{ background: #16181E; border: 1px solid rgba(255,255,255,0.08);
                                              font-size: 13px; padding: 6px 10px; }}
 QLineEdit#chatsearch:focus, QComboBox#chatcombo:focus {{ border: 1px solid rgba(255,107,74,0.55); }}
+QPushButton#run {{ background: {RUN_PILL}; color: #14161C; border: none; border-radius: 14px;
+                   font-family: "{BODY_FAMILY}"; font-size: 12px; font-weight: 700; padding: 0 13px; }}
+QPushButton#run:hover {{ background: #FFFFFF; }}
+QPushButton#run:disabled {{ background: {CONTROL}; color: {TEXT_3}; }}
+QPushButton#textlink {{ background: transparent; color: {TEXT_2}; border: none; font-family: "{BODY_FAMILY}";
+                        font-size: 12px; padding: 2px 4px; }}
+QPushButton#textlink:hover {{ color: {TEXT}; }}
+QPushButton#historyrow {{ background: transparent; border: none; border-radius: 12px; text-align: left; }}
+QPushButton#historyrow:hover {{ background: {CARD}; }}
 QPushButton#newpill {{ background: {CONTROL}; color: {TEXT}; border: 1px solid rgba(255,255,255,0.10);
                        border-radius: 14px; font-family: "{BODY_FAMILY}"; font-size: 12px; font-weight: 600;
                        padding: 6px 14px; }}
@@ -210,6 +246,10 @@ def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) 
         path.lineTo(2.5, 10.5)
         path.closeSubpath()
         p.drawPath(path)
+    elif kind == "history":  # a clock (the chat's History tab)
+        p.drawEllipse(QRectF(2.5, 2.5, 11, 11))
+        p.drawLine(QPointF(8, 8), QPointF(8, 5))
+        p.drawLine(QPointF(8, 8), QPointF(10.4, 9.4))
     elif kind == "link":  # an arrow leaving a box (a card that opens in the browser)
         p.drawLine(QPointF(7, 3), QPointF(3, 3))
         p.drawLine(QPointF(3, 3), QPointF(3, 13))
@@ -267,6 +307,42 @@ def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) 
         path.closeSubpath()
         p.drawPath(path)
         p.drawLine(QPointF(8, 9.4), QPointF(8, 14))
+    elif kind == "plus":
+        p.drawLine(QPointF(8, 3), QPointF(8, 13))
+        p.drawLine(QPointF(3, 8), QPointF(13, 8))
+    elif kind == "camera":
+        path = QPainterPath(QPointF(2.5, 5.5))
+        for x, y in ((5, 5.5), (6.4, 3.5), (9.6, 3.5), (11, 5.5), (13.5, 5.5), (13.5, 13), (2.5, 13)):
+            path.lineTo(x, y)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawEllipse(QPointF(8, 9.2), 2.3, 2.3)
+    elif kind == "chart":  # bars on a base line (the play report)
+        for x, top in ((3.5, 8), (7, 4), (10.5, 9.5)):
+            p.drawLine(QPointF(x, 13), QPointF(x, top))
+        p.drawLine(QPointF(1.8, 13.4), QPointF(14.2, 13.4))
+    elif kind == "retry":  # a circling arrow ("outra resposta", "Atualizar")
+        p.drawArc(QRectF(3, 3, 10, 10), 30 * 16, 280 * 16)
+        p.drawLine(QPointF(12.3, 3.2), QPointF(12.4, 6.1))
+        p.drawLine(QPointF(12.4, 6.1), QPointF(9.5, 6.0))
+    elif kind in ("thumb_up", "thumb_down"):
+        p.save()
+        if kind == "thumb_down":
+            p.translate(0, 16)
+            p.scale(1, -1)
+        p.drawRect(QRectF(2.5, 7.5, 2.5, 6))
+        path = QPainterPath(QPointF(5, 7.5))
+        for x, y in ((7.6, 2.8), (8.8, 2.8), (9.4, 4), (8.8, 6.8), (12.6, 6.8), (13.4, 8), (12.2, 13.5), (5, 13.5)):
+            path.lineTo(x, y)
+        p.drawPath(path)
+        p.restore()
+    elif kind == "speaker":
+        path = QPainterPath(QPointF(2.5, 6))
+        for x, y in ((5, 6), (8.5, 3), (8.5, 13), (5, 10), (2.5, 10)):
+            path.lineTo(x, y)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawArc(QRectF(7, 5, 5, 6), -60 * 16, 120 * 16)
     elif kind == "collapse":  # an arrow going back into a small circle (the pane folds into the orb)
         p.drawEllipse(QPointF(11.5, 11.5), 2.2, 2.2)
         p.drawLine(QPointF(9.2, 9.2), QPointF(3.2, 3.2))
@@ -282,3 +358,99 @@ def animate_on_hover(button, kind: str, color: str, size: int) -> anim_icons.Hov
     player = anim_icons.HoverPlayer(button, kind, lambda: button.setIcon(line_icon(kind, color, size, player.frame)))
     button.setIcon(line_icon(kind, color, size))
     return player
+
+
+# ---------------------------------------------------------------- the chevron (owner, 2026-12-03)
+# One arrow for the whole app instead of the platform's triangles and the "▾ ▸" glyphs:
+# a short rounded stroke in the site's coral gradient.
+_CHEVRON_POINTS = {"down": ((-1, -0.5), (0, 0.5), (1, -0.5)), "up": ((-1, 0.5), (0, -0.5), (1, 0.5)),
+                   "right": ((-0.5, -1), (0.5, 0), (-0.5, 1)), "left": ((0.5, -1), (-0.5, 0), (0.5, 1))}
+
+
+def paint_chevron(p: QPainter, center: QPointF, size: float, direction: str = "down", color: str | None = None,
+                  width: float | None = None) -> None:
+    """A chevron `size` px wide, centred on `center`. No color: the coral gradient."""
+    from PySide6.QtGui import QLinearGradient
+    half = size / 2.0
+    pts = [QPointF(center.x() + x * half * 0.9, center.y() + y * half * 0.9) for x, y in _CHEVRON_POINTS[direction]]
+    path = QPainterPath(pts[0])
+    path.lineTo(pts[1])
+    path.lineTo(pts[2])
+    if color:
+        brush = QColor(color)
+    else:
+        g = QLinearGradient(center.x() - half, center.y() - half, center.x() + half, center.y() + half)
+        g.setColorAt(0.0, QColor(GRAD[0]))
+        g.setColorAt(0.5, QColor(GRAD[1]))
+        g.setColorAt(1.0, QColor(GRAD[2]))
+        brush = g
+    pen = QPen(brush, width or max(1.5, size * 0.17))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.restore()
+
+
+CHEVRON_GAP = 6  # px between a button's text and its chevron
+
+
+def chevron_pixmap(direction: str = "down", size: int = 10, color: str | None = None, dpr: float = 2.0,
+                   gap: int = 0) -> QPixmap:
+    """`gap` px of empty space on the chevron's left (it sits after the text)."""
+    px = QPixmap(int((size + gap) * dpr), int(size * dpr))
+    px.setDevicePixelRatio(dpr)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    paint_chevron(p, QPointF(gap + size / 2, size / 2), size, direction, color)
+    p.end()
+    return px
+
+
+def chevron_icon(direction: str = "down", size: int = 10, color: str | None = None, gap: int = 0) -> QIcon:
+    icon = QIcon()
+    for dpr in (1.0, 2.0):
+        icon.addPixmap(chevron_pixmap(direction, size, color, dpr, gap))
+    return icon
+
+
+# A combo box's arrow comes only from a stylesheet image (the Windows 11 style draws none
+# through the app style): assets/chevron/down.png (+ @2x), made by eval/make_chevron_assets.py.
+_CHEVRON_DOWN = (Path(__file__).parent / "assets" / "chevron" / "down.png").as_posix()
+COMBO_ARROW_QSS = (f"QComboBox::down-arrow {{ image: url({_CHEVRON_DOWN}); width: 10px; height: 10px; }}"
+                   " QComboBox::drop-down { border: none; width: 26px; }")
+
+
+def set_chevron(button, direction: str = "down", size: int = 10, color: str | None = None) -> None:
+    """The chevron AFTER the button's text (right-to-left puts the icon on the right)."""
+    from PySide6.QtCore import QSize
+    button.setIcon(chevron_icon(direction, size, color, CHEVRON_GAP))
+    button.setIconSize(QSize(size + CHEVRON_GAP, size))
+    button.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+
+
+def chevron_style():
+    """An app style whose arrows (combo boxes, menus, spin boxes) are the chevron:
+    `app.setStyle(chevron_style())` once, before the stylesheets."""
+    from PySide6.QtWidgets import QProxyStyle, QStyle
+    arrows = {QStyle.PrimitiveElement.PE_IndicatorArrowDown: "down",
+              QStyle.PrimitiveElement.PE_IndicatorArrowUp: "up",
+              QStyle.PrimitiveElement.PE_IndicatorArrowRight: "right",
+              QStyle.PrimitiveElement.PE_IndicatorArrowLeft: "left"}
+
+    class ChevronStyle(QProxyStyle):
+        def drawPrimitive(self, element, option, painter, widget=None):  # noqa: N802
+            direction = arrows.get(element)
+            if direction is None:
+                return super().drawPrimitive(element, option, painter, widget)
+            r = QRectF(option.rect)
+            size = max(6.0, min(10.0, min(r.width(), r.height()) * 0.8))
+            paint_chevron(painter, r.center(), size, direction)
+
+    return ChevronStyle()  # wraps the style the app already uses; only the arrows change
+
+
+QSS += COMBO_ARROW_QSS  # every window styled with QSS gets the chevron in its combo boxes

@@ -197,10 +197,11 @@ class HudClient:
     # -- the Chat view (docs/agentic_chat.md, phase 1, 2026-11-21) -----------
     # Memory only on the UI side: the window shows this run's turns and
     # writes nothing. The texts are what the server already sends per turn.
-    def chat_question(self, text: str, game: str | None = None) -> None:
-        """The turn's question (turn_meta), opening a new turn in the chat."""
+    def chat_question(self, text: str, game: str | None = None, turn_id: str = "") -> None:
+        """The turn's question (turn_meta), opening a new turn in the chat.
+        `turn_id`: what its 👍 / 👎 sends back (server/feedback.py)."""
         if text:
-            self._send({"type": "chat_question", "text": text, "game": game})
+            self._send({"type": "chat_question", "text": text, "game": game, "turn_id": turn_id})
 
     def chat_answer(self, text: str) -> None:
         """A piece of the answer (turn_text), appended to the newest turn."""
@@ -272,6 +273,44 @@ class HudClient:
     def chat_done(self, outcome: str) -> None:
         """The turn ended; "failed" when the connection dropped."""
         self._send({"type": "chat_done", "outcome": outcome})
+
+    def chat_mods(self, op: str, items: list[dict]) -> None:
+        """A Minecraft install on screen (client/mod_install.py): op "plan" (one
+        item: "Instalar" / "Agora não") or "choices" (2-3 items, a button each).
+        Only what the card shows goes over: title, kind, version, file count, size."""
+        slim = [{"title": str(i.get("title") or "")[:80], "kind": str(i.get("kind") or ""),
+                 "game_version": str(i.get("game_version") or ""), "files": len(i.get("files") or []),
+                 "size": int(i.get("size") or 0), "needs_loader": i.get("needs_loader")}
+                for i in items if isinstance(i, dict)]
+        self._send({"type": "chat_mods", "op": op, "items": slim})
+
+    def mods_state(self, state: str, text: str = "") -> None:
+        """The install card's next state: "installing", "done" (text: what
+        happened and the steps; also a tray message), "cancelled", "failed"."""
+        self._send({"type": "mods_state", "state": state, "text": text})
+
+    def remind(self, text: str) -> None:
+        """A reminder as a tray notification (a kept yes waiting for the
+        Minecraft Launcher to close; the chat may not have its card any more)."""
+        self._send({"type": "remind", "text": str(text)[:300]})
+
+    def chat_skin(self, name: str, preview_b64: str, model: str) -> None:
+        """A skin Ombri drew: its front/back preview under the newest answer,
+        with "Salvar skin"."""
+        self._send({"type": "chat_skin", "name": str(name)[:40], "preview": preview_b64, "model": model})
+
+    def skin_state(self, state: str, text: str = "", path: str = "", buttons: list[str] | None = None) -> None:
+        """The skin card's next paragraph (client/skin_install.py): "saved"
+        (text + the file's path: a link, and the tray message opens it),
+        "looking" (a passing line), "offer" (text + [Colocar, Agora não]),
+        "launcher_open" (the buttons stay), "added" / "skipped" / "steps" /
+        "result_failed", "failed". A "\n" in text starts a new paragraph."""
+        msg = {"type": "skin_state", "state": state, "text": text}
+        if path:
+            msg["path"] = path
+        if buttons:
+            msg["buttons"] = [str(b)[:30] for b in buttons[:2]]
+        self._send(msg)
 
     def chat_confirm(self, text: str) -> None:
         """A typed note: the chat shows "Sim, guardar" / "Não" under it."""

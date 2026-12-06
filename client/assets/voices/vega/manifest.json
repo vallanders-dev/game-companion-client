@@ -3,7 +3,7 @@
   "filler_2": "Un segundo...",
   "filler_3": "Verificando...",
   "filler_4": "Mmm, déjame mirar...",
-  "cap_reached": "Se alcanzó el límite diario de llamadas de la prueba. Mañana se reinicia solo; hasta entonces no puedo responder.",
+  "cap_reached": "Se acabaron tus usos de hoy. Mañana vuelven solos; hasta entonces no puedo responder.",
   "game_ask": "No identifiqué el juego automáticamente. ¿Qué juego estás jugando?",
   "game_reask": "No lo reconocí. ¿Qué juego estás jugando?",
   "game_unresolved": "No pude identificar el juego por voz. Presiona F8 o F6 para intentarlo de nuevo.",
@@ -17,5 +17,12 @@
   "no_notes": "Ahora mismo no tengo una respuesta confiable para eso. Prueba preguntarlo de otra forma, o cuéntame la respuesta con F6 y la recuerdo para la próxima.",
   "closing_ack": "¡Perfecto! Cualquier cosa, me llamas.",
   "ack": "¿Sí?",
-  "pane_fullscreen": "El juego está en pantalla completa exclusiva, así que Windows no me deja mostrar el panel encima. En ventana o pantalla completa sin bordes sí aparece."
+  "pane_fullscreen": "El juego está en pantalla completa exclusiva, así que Windows no me deja mostrar el panel encima. En ventana o pantalla completa sin bordes sí aparece.",
+  "task_install_done": "Listo: terminé la instalación. Los detalles están en el chat.",
+  "task_install_failed": "La instalación no funcionó. Dejé el motivo en el chat.",
+  "task_fabric_added": "Listo: el perfil de Fabric ya está en tu launcher. Solo abre el juego con él.",
+  "task_skin_added": "Listo: la skin ya está en tu launcher.",
+  "task_launcher_failed": "No pude ponerlo en tu launcher. Dejé el motivo en el chat.",
+  "task_install_already": "Ya estaba instalado: no tuve que cambiar nada. Los detalles están en el chat.",
+  "task_reinstall_done": "Listo: lo reinstalé con una copia nueva. Los detalles están en el chat."
 }

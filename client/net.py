@@ -456,6 +456,10 @@ class ServerSession:
                 continue
             if key == "visual" and not self.supports("visual"):
                 continue
+            if key == "mods" and not self.supports("mod_install"):
+                continue
+            if key == "skin" and not self.supports("skins"):
+                continue
             clean[key] = value
         return Speculator(self, turn_id, game, clean)
 
@@ -490,6 +494,15 @@ class ServerSession:
             raise ServerError(f"servidor respondeu {exc.code}") from exc
         except Exception as exc:  # noqa: BLE001 - DNS, timeout, refused
             raise ServerError(f"não consegui falar com o servidor: {exc}") from exc
+
+    def rate_answer(self, turn_id: str, rating: int) -> bool:
+        """The chat's 👍 (1) / 👎 (-1) / taken back (0) on one answer
+        (`POST /v1/feedback`): only the turn id goes, the server knows the
+        answer. True when the server kept it."""
+        if not self.supports("feedback"):
+            return False
+        return bool(self._rest("POST", "/v1/feedback", body={"turn_id": str(turn_id)[:64],
+                                                            "rating": int(rating)}).get("kept"))
 
     def save_recap_card(self, offer_id: str) -> bool:
         """The recap card's "Sim, salva" (`POST /v1/recap/save`). True when the
@@ -705,6 +718,7 @@ class ServerSession:
         on_meta=None,
         on_text=None,
         on_cards=None,
+        on_detail=None,
         on_audio=None,
         on_usage=None,
         wake: bool = False,
@@ -721,6 +735,10 @@ class ServerSession:
         game_context: dict | None = None,
         visual: dict | None = None,
         on_visual=None,
+        mods: dict | None = None,
+        on_mods=None,
+        skin: dict | None = None,
+        on_skin=None,
         early_frame: "EarlyFrame | None" = None,
     ) -> dict:
         """One ask-turn, start to finish - blocks until `turn_result`
@@ -813,6 +831,10 @@ class ServerSession:
             msg["game_context"] = game_context  # edition / version / the game's language, by code
         if visual is not None and self.supports("visual"):
             msg["visual"] = visual  # the in-game pane's state; the server stays stateless about it
+        if mods is not None and self.supports("mod_install"):
+            msg["mods"] = mods  # a Minecraft install plan on screen (client/mod_install.py), the launcher kind
+        if skin is not None and self.supports("skins"):
+            msg["skin"] = skin  # {"active"}: a skin Ombri drew is on screen (client/skin_save.py)
         frames: list = [json.dumps(msg)]
         if screenshot_bytes is not None and not msg.get("early_frame"):
             frames.append(screenshot_bytes)
@@ -826,10 +848,12 @@ class ServerSession:
         self._send_opening(frames, with_picture)
 
         return self._pump(turn_id, cancel, on_state, on_meta, on_text, on_audio, on_usage, record_reply,
-                          on_cards=on_cards, on_guide=on_guide, on_visual=on_visual)
+                          on_cards=on_cards, on_guide=on_guide, on_visual=on_visual, on_mods=on_mods, on_skin=on_skin,
+                          on_detail=on_detail)
 
     def _pump(self, turn_id: str, cancel, on_state, on_meta, on_text, on_audio, on_usage,
-              record_reply=None, on_cards=None, on_guide=None, on_visual=None) -> dict:
+              record_reply=None, on_cards=None, on_guide=None, on_visual=None, on_mods=None, on_skin=None,
+              on_detail=None) -> dict:
         cancel_sent = False
         while True:
             if cancel is not None and cancel.is_set() and not cancel_sent:
@@ -857,6 +881,8 @@ class ServerSession:
             if mtype == "turn_state":
                 if on_state is not None:
                     on_state(data["state"])
+                if on_detail is not None and isinstance(data.get("detail"), str) and data["detail"]:
+                    on_detail(data["detail"])  # what the wait is ("skin_draw"): the chat's work phrases
                 if data["state"] == "ouvindo" and record_reply is not None:
                     # F8 pressed for a note: the server's "save it?" has been
                     # spoken - record the yes/no and send it (see remember()).
@@ -876,6 +902,12 @@ class ServerSession:
             elif mtype == "visual" and on_visual is not None:
                 # pictures for the in-game pane, or a command on it (client/gui/game_pane.py)
                 on_visual({k: v for k, v in data.items() if k != "type"})
+            elif mtype == "mods" and on_mods is not None:
+                # a Minecraft install: a plan / choices to show, or "install" / "cancel" (client/mod_install.py)
+                on_mods({k: v for k, v in data.items() if k not in ("type", "turn_id")})
+            elif mtype == "skin" and on_skin is not None:
+                # a Minecraft skin Ombri drew (op "show"), or "save" (server/skins.py)
+                on_skin({k: v for k, v in data.items() if k not in ("type", "turn_id")})
             elif mtype == "turn_result":
                 return data
             # anything else (a stray note_prompt/stt_result meant for a

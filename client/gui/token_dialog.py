@@ -46,6 +46,7 @@ from client.config import (
 from client.gui.fonts import body_font, ensure_fonts_loaded, heading_font
 from client.gui.settings_save import clean_token, submit  # noqa: F401 - clean_token re-exported (it lived here)
 from client.gui.theme import DARK_THEME as T
+from client.gui.widgets import COMBO_ARROW_QSS
 
 REASONS = ("missing", "rejected", "settings")
 
@@ -194,7 +195,7 @@ QSlider::handle:horizontal {{ background: {T.text_primary}; width: 14px; margin:
 QSlider::sub-page:horizontal:disabled {{ background: #3A3F4B; }}
 QSlider::handle:horizontal:disabled {{ background: #4A4F5B; }}
 QLabel:disabled {{ color: {T.text_muted}; }}
-"""
+""" + COMBO_ARROW_QSS
 
 
 # Windows primary language ids -> Ombri's language (anything else: English).

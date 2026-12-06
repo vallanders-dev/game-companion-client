@@ -3,7 +3,7 @@
   "filler_2": "Só um instante...",
   "filler_3": "Verificando...",
   "filler_4": "Hmm, deixa eu olhar aqui...",
-  "cap_reached": "O limite diário de chamadas do teste foi atingido. Amanhã ele reseta sozinho; até lá eu não consigo responder.",
+  "cap_reached": "Seus usos de hoje acabaram. Amanhã eles voltam sozinhos; até lá eu não consigo responder.",
   "game_ask": "Não identifiquei o jogo automaticamente. Qual jogo você está jogando?",
   "game_reask": "Não reconheci. Qual jogo você está jogando?",
   "game_unresolved": "Não consegui identificar o jogo por voz. Aperte F8 ou F6 pra tentar de novo.",
@@ -17,5 +17,12 @@
   "sample": "Oi! Eu sou o Ombri. É só apertar F8 e me perguntar o que quiser sobre o seu jogo.",
   "game_none": "Beleza, sem jogo então. Não pergunto mais.",
   "ack": "Oi?",
-  "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar o painel por cima dele. Em janela ou tela cheia sem bordas ele aparece."
+  "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar o painel por cima dele. Em janela ou tela cheia sem bordas ele aparece.",
+  "task_install_done": "Pronto: terminei a instalação. Os detalhes estão no chat.",
+  "task_install_failed": "A instalação não deu certo. Deixei o motivo no chat.",
+  "task_fabric_added": "Pronto: o perfil Fabric já está no seu launcher. É só abrir o jogo por ele.",
+  "task_skin_added": "Pronto: a skin já está no seu launcher.",
+  "task_launcher_failed": "Não consegui colocar no seu launcher. Deixei o motivo no chat.",
+  "task_install_already": "Já estava instalado: não precisei mudar nada. Os detalhes estão no chat.",
+  "task_reinstall_done": "Pronto: reinstalei com uma cópia nova. Os detalhes estão no chat."
 }

@@ -133,6 +133,8 @@ def clean_item(raw) -> dict | None:
         "kind": kind if kind in KINDS else "idea",
         "mime": mime,
         "image": bytes(image),
+        # shown whole, never cropped to the pane's shape (a skin: the head and feet must show)
+        "fit": raw.get("fit") is True,
     }
     for key in ("step", "steps"):
         try:

@@ -31,7 +31,7 @@ stdin, JSON lines from the client:
   {"type": "show"}
   {"type": "features", "list": [str]}            # what the server can do ("notes", "recap")
   {"type": "notes", "items": [{id, game, note, created, source}], "error": str}
-  {"type": "chat_question", "text": str, "game": str|null}   # the turn's question (turn_meta) - Chat view
+  {"type": "chat_question", "text": str, "game": str|null, "turn_id": str}   # the turn's question (turn_meta) - Chat view
   {"type": "chat_answer", "text": str}           # a piece of the answer, appended to the newest turn
   {"type": "chat_cards", "cards": [{kind, url, title, site, thumb}]}  # under the newest answer (phase 2 sends)
   {"type": "chat_stage", "stage": "screen"}      # the client took a screenshot for this turn
@@ -41,6 +41,11 @@ stdin, JSON lines from the client:
   {"type": "visual", "action": "open|index|pin|unpin|back|show|close", "items"?, "index"?, "query"?, "style"?}
                                                  # pictures in the in-game pane (client/gui/game_pane.py, 2026-11-24)
   {"type": "pane", "action": "back|show|close"}  # the in-game pane itself, whatever it shows
+  {"type": "chat_mods", "op": "plan|choices", "items": [{title, kind, game_version, files, size, needs_loader}]}
+  {"type": "mods_state", "state": "installing|done|failed|cancelled", "text"?}  # client/mod_install.py
+  {"type": "chat_skin", "name": str, "preview": base64 PNG, "model": "classic|slim"}  # client/skin_save.py
+  {"type": "skin_state", "state": "saved|looking|offer|launcher_open|waiting|added|skipped|steps|result_failed|failed",
+   "text": str, "path"?: str, "buttons"?: [add, skip]}   # client/skin_install.py
 The chat's questions and answers live in memory only. The cards' links (url,
 title, site, kind, game, time - never the question) are kept on this PC by
 client/links_store.py for the Links tab (owner decision, 2026-11-23).
@@ -50,7 +55,7 @@ diagnostic print goes to stderr, i.e. output/overlay.log):
           | "notes_list" | "notes_delete:<id>" | "recap_save:<id>" | "game_set:<name>" | "games_list"
           | "chat_send:{text, remember}" | "chat_mic" | "chat_confirm:yes|no"
           | "guide_state:<id>:<layer>[:list]" | "guide_open:<id>" | "guide_list:<game>"
-          | "pane_state:<json>" | "pane_hidden:fullscreen"}
+          | "pane_state:<json>" | "pane_hidden:fullscreen" | "mods_install:<i>" | "mods_cancel" | "skin_save" | "rate:<turn_id>:<-1|0|1>"}
 ("settings" is no longer sent: since 2026-11-21 the settings are a panel of
 the main window; main.py still answers it for an older UI build.)
 Exits on stdin EOF, i.e. whenever the client exits.
@@ -74,14 +79,14 @@ from PySide6.QtWidgets import (
 
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY, ensure_fonts_loaded
 from client.gui.main_window import CHIP_TEXT, TEXT, TEXT_2, MainWindow, line_icon
-from client.gui.widgets import ACCENT, BG, CARD, CONTROL, TEXT_3
+from client.gui.widgets import ACCENT, BG, CARD, COMBO_ARROW_QSS, CONTROL, TEXT_3, chevron_style
 from client.gui import indicator
 from client.gui.orb import claim_taskbar_identity, sphere_image
 from client.gui.overlay import DARK_THEME, HudState, OverlayWindow
 from client.gui.game_pane import GamePane
 from client.gui import pane_store
 from client.gui.ui_texts import ui
-from client import links_store
+from client import chat_history, links_store, skin_save, video_player
 
 STATES = {s.value: s for s in HudState}
 SHADOW_PAD = 14  # px around a notice for its soft shadow
@@ -256,7 +261,7 @@ PICKER_QSS = TOAST_QSS + f"""
 QComboBox {{ background: {CARD}; color: {TEXT}; border: 1px solid rgba(255, 255, 255, 18); border-radius: 8px;
              padding: 6px 10px; font-family: "{BODY_FAMILY}"; font-size: 14px; min-height: 24px; }}
 QComboBox QAbstractItemView {{ background: {CARD}; color: {TEXT}; selection-background-color: {CONTROL}; }}
-"""
+""" + COMBO_ARROW_QSS
 GAME_NAME_MAX = 80  # same cap as client/main.py
 
 
@@ -407,11 +412,28 @@ class Ui:
         self.window.chat_send_requested.connect(
             lambda text, remember: _send("chat_send:" + json.dumps({"text": text, "remember": bool(remember)},
                                                                    ensure_ascii=False)))
+        self.window.chat_screen_requested.connect(
+            lambda text: _send("chat_send:" + json.dumps({"text": text, "remember": False, "screen": True},
+                                                         ensure_ascii=False)))
         self.window.chat_mic_requested.connect(lambda: _send("chat_mic"))
         self.window.chat_confirm_answered.connect(lambda yes: _send("chat_confirm:" + ("yes" if yes else "no")))
+        self.window.chat.mods_answered.connect(_send)  # "mods_install:<i>" / "mods_cancel"
+        self.window.chat.skin_save_requested.connect(lambda: _send("skin_save"))
+        self.window.chat.skin_add_requested.connect(lambda: _send("skin_add"))
+        self.window.chat.skin_skip_requested.connect(lambda: _send("skin_skip"))
+        self.window.chat.answer_rated.connect(lambda tid, r: _send(f"rate:{tid}:{r}"))
         self.window.chat_toggled.connect(
             lambda on: on and self.window.chat.set_links(links_store.load(self.links_path)))
         self._links_path = None  # None = %APPDATA%/Parca/links.json (a test sets a scratch path)
+        # The History tab (client/chat_history.py, owner 2026-12-03): kept on this PC only.
+        self.history_base: Path | None = None  # None = %APPDATA%/Parca (worked out at call time); a test sets a scratch folder
+        h = self.window.chat.history
+        h.fetch_list = lambda: chat_history.list_sessions(self._history_base())
+        h.fetch_session = lambda sid: chat_history.load(self._history_base(), sid)
+        h.clear = lambda: chat_history.clear(self._history_base())
+        h.keep = self._history_on
+        h.set_keep = self._set_history_on
+        self.window.chat.turn_recorded.connect(self._keep_turn)
         # The build guide (build_pane.GuideKeeper, the chat's live card): where it is, so main.py's
         # next turn_start.guide says so; its clicks that need the server.
         self.window.guide_state_changed.connect(
@@ -426,9 +448,18 @@ class Ui:
         self.window.guide.finished.connect(self.pane.show_finished)  # the last layer done: the front shot stays up
         self.pane.state_changed.connect(
             lambda state: _send("pane_state:" + json.dumps(state, ensure_ascii=False, separators=(",", ":"))))
+        # the pane says it is there from the start: before, the state went out only on its first change,
+        # so the first "show me a video of..." after a start reached the server with no pane and the
+        # videos went to the chat (owner's test 2026-12-04, server log "lists -> chat_only")
+        QTimer.singleShot(0, self.pane._emit_state)
         self.pane.visual_shown.connect(self._visual_shown)
         self.pane.hidden_by_fullscreen.connect(lambda: _send("pane_hidden:fullscreen"))
+        # a YouTube card's "No painel" plays it in the pane (client/video_player.py, owner 2026-12-03)
+        self.window.chat.video_to_pane.connect(self._video_to_pane)
+        self.pane.video_note.connect(lambda text: self.tray.showMessage("Ombri", text, indicator.app_icon(), 4000))
         self.overlay.click_through_changed.connect(self.pane.set_click_through)
+        # never silent: with it on nothing of Ombri's takes a click (the owner, 2026-12-02)
+        self.overlay.click_through_changed.connect(lambda on: self._notice("click_through_on" if on else "click_through_off"))
         self.overlay.clicked.connect(self.pane.orb_clicked)
 
         self.tray = QSystemTrayIcon(indicator.tray_icon())
@@ -460,6 +491,9 @@ class Ui:
         self.menu.addAction(self.a_quit)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._tray_click)
+        # a notification that names a file opens Explorer on it when clicked (the saved skin)
+        self._tray_file = ""
+        self.tray.messageClicked.connect(self._tray_message_click)
         self.tray.show()
         self._texts()
         if not self.start_in_tray:
@@ -469,6 +503,36 @@ class Ui:
             self.window.show_and_raise()
 
     # ------------------------------------------------------------------ helpers
+
+    def _history_base(self):
+        if self.history_base is not None:
+            return self.history_base
+        from client import config as _config  # read now: a test points APPDATA at a scratch folder
+
+        return _config.USER_SETTINGS_DIR
+
+    def _history_on(self) -> bool:
+        from client import config as _config
+
+        if self.history_base is not None:
+            return getattr(self, "_history_flag", True)
+        return chat_history.enabled(_config._read_user_settings())
+
+    def _set_history_on(self, on: bool) -> None:
+        if self.history_base is not None:
+            self._history_flag = bool(on)
+            return
+        from client.config import save_user_settings
+
+        save_user_settings(chat_history=bool(on))
+
+    def _keep_turn(self, rec: dict) -> None:
+        if not self._history_on():
+            return
+        try:
+            chat_history.add_turn(self._history_base(), rec)
+        except OSError as exc:
+            print(f"[ui-process] histórico: não guardei ({type(exc).__name__})", flush=True)
 
     @property
     def links_path(self):
@@ -519,6 +583,15 @@ class Ui:
         self.window.open_settings()
         self.window.show_and_raise()
 
+    def _tray_message_click(self) -> None:
+        if self._tray_file:
+            skin_save.reveal(self._tray_file)
+
+    def _tray_message(self, text: str, ms: int, file: str = "") -> None:
+        """A tray notification; `file`: a click on it opens Explorer on that file."""
+        self._tray_file = file
+        self.tray.showMessage("Ombri", text, indicator.app_icon(), ms)
+
     def _tray_click(self, reason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.window.show_and_raise()
@@ -527,7 +600,14 @@ class Ui:
         if not self.told_tray:
             self.told_tray = True
             self.tray.showMessage("Ombri", ui(self.window.lang, "still_running"),
-                                  indicator.tray_icon(), 4000)
+                                  indicator.app_icon(), 4000)
+
+    def _video_to_pane(self, url: str, title: str) -> None:
+        if not video_player.VIDEO_IN_PANE:
+            return
+        item = self.pane.video_item(url, title)
+        if item is not None:
+            self.pane.play_video(item)
 
     def _show_state(self) -> None:
         shown = "pausado" if self.paused else self.state
@@ -589,12 +669,14 @@ class Ui:
             self.picker.set_games([g for g in (msg.get("list") or []) if isinstance(g, str)])
         elif kind == "chat_question":
             game = msg.get("game")
-            self.window.chat_question(str(msg.get("text") or ""), str(game) if game else None)
+            self.window.chat_question(str(msg.get("text") or ""), str(game) if game else None,
+                                      str(msg.get("turn_id") or ""))
         elif kind == "chat_answer":
             self.window.chat_answer(str(msg.get("text") or ""))
         elif kind == "chat_cards":
             cards = list(msg.get("cards")) if isinstance(msg.get("cards"), list) else []
             self.window.chat_cards(cards)
+            self.pane.set_last_video(cards)  # "toca o vídeo" plays the newest video card
             if cards:  # kept on this PC for the Links tab: links only, never the question
                 self.window.chat.set_links(links_store.add(cards, self.window.game, self.links_path))
         elif kind == "recipe":
@@ -612,6 +694,28 @@ class Ui:
             self.window.chat.turn_done(str(msg.get("outcome") or ""))
         elif kind == "chat_confirm":
             self.window.chat.ask_confirm(str(msg.get("text") or ""))
+        elif kind == "chat_mods":
+            items = msg.get("items") if isinstance(msg.get("items"), list) else []
+            self.window.chat.ask_mods(str(msg.get("op") or "plan"), items)
+        elif kind == "chat_skin":
+            self.window.chat.show_skin(str(msg.get("name") or ""), str(msg.get("preview") or ""))
+        elif kind == "skin_state":
+            state, text = str(msg.get("state") or ""), str(msg.get("text") or "")
+            path = str(msg.get("path") or "")
+            buttons = [str(b) for b in msg.get("buttons") or [] if isinstance(b, str)][:2]
+            self.window.chat.skin_state(state, text, path, buttons)
+            if state == "saved" and text:
+                self._tray_message(text, 8000, path)
+            elif state in ("added", "failed", "result_failed") and text:
+                self._tray_message(text.split("\n")[0], 8000)
+        elif kind == "remind":
+            if msg.get("text"):
+                self._tray_message(str(msg["text"]), 10000)
+        elif kind == "mods_state":
+            state, text = str(msg.get("state") or ""), str(msg.get("text") or "")
+            self.window.chat.mods_state(state, text)
+            if state in ("done", "failed") and text:
+                self.tray.showMessage("Ombri", text, indicator.app_icon(), 8000)
         elif kind == "chat_open":
             self.window.show_and_raise()
             self.window.open_chat(1 if msg.get("tab") == "links" else 0)
@@ -669,6 +773,9 @@ class Ui:
             # "Trocar" and the tray's "Jogo", both of which need a click.
             self.notice.pop(ui(L, "pick_title"), ui(L, "game_ask_body"), None, None,
                             listening=ui(L, "notice_listening"))
+        elif kind in ("click_through_on", "click_through_off"):
+            self.notice.pop(ui(L, kind + "_title"), ui(L, kind + "_body", hotkey="Scroll Lock"), None, None,
+                            seconds=10 if kind == "click_through_on" else 4)
         elif kind == "recap_saved":
             self.notice.pop(ui(L, "recap_saved_title"), ui(L, "recap_saved_body"), None, None, seconds=6)
         elif kind == "recap_failed":
@@ -701,6 +808,7 @@ def main() -> None:
 
     claim_taskbar_identity()
     app = QApplication(sys.argv)
+    app.setStyle(chevron_style())  # Ombri's chevron for every arrow Qt draws (owner, 2026-12-03)
     app.setQuitOnLastWindowClosed(False)  # hiding the window to the tray must not end the UI
     ensure_fonts_loaded()
     ui_state = Ui(app, start_in_tray="--tray" in sys.argv[1:])

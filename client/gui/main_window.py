@@ -4,7 +4,7 @@ Built to the approved mockup (the "Janela principal" and "Sem jogo aberto"
 screens): a dark, frameless, rounded window with its own title bar. Before a
 game is detected it shows the "Abra um jogo" view; from the first detected
 game on, the status view: the orb and its state, the connection, the game,
-questions left today, the hotkeys, the voice. Minimize and close both hide
+uses (usos) left today, the hotkeys, the voice. Minimize and close both hide
 it to the tray - Ombri keeps running.
 
 Pure view: it never talks to the voice loop itself. ui_process.py feeds it
@@ -50,14 +50,15 @@ from client.gui.chat_view import CHAT_W, ChatView
 from client.gui.fonts import HEADING_FAMILY, ensure_fonts_loaded
 from client.gui.orb import HALO_STATES, breathing_scale, draw_sphere, draw_thinking_halo, sphere_image, state_color
 from client.gui import recipe_strip
+from client.gui.pixel_sky import PixelSky, is_minecraft
 from client.gui.recipe_strip import RecipeOverlay
 from client.gui.settings_panel import SettingsPanel
 from client.gui.shadow import HEAD_CY, HEAD_RX, HEAD_RY
 from client.gui.speaking import make_design
-from client.gui.ui_texts import UI, questions, ui
+from client.gui.ui_texts import UI, ui
 from client.gui.widgets import (  # noqa: F401 - the palette and helpers lived here until 2026-11-21; still exported
     ACCENT, BAR, BG, CARD, CHIP_TEXT, CONTROL, OK_GREEN, QSS, RADIUS, TEXT, TEXT_2, TEXT_3, WARN_AMBER, WINDOW_H,
-    WINDOW_W, _card, _label, animate_on_hover, line_icon,
+    WINDOW_W, _card, _label, animate_on_hover, line_icon, set_chevron,
 )
 
 
@@ -301,6 +302,7 @@ class MainWindow(QWidget):
     note_delete_requested = Signal(str)  # the player confirmed a delete
     game_pick_requested = Signal()  # "Trocar" on the game card: open the game picker
     chat_send_requested = Signal(str, bool)  # a typed message (text, remember) -> main.py
+    chat_screen_requested = Signal(str)  # the quick menu's "O que tem na minha tela?" -> main.py, with the screen
     chat_mic_requested = Signal()  # the chat's mic button: F8
     chat_confirm_answered = Signal(bool)  # a typed note's "Sim, guardar" / "Não"
     chat_toggled = Signal(bool)  # the chat opened / closed (ui_process loads the links on open)
@@ -334,6 +336,7 @@ class MainWindow(QWidget):
         # a spring, not a curve: opening and closing carry momentum and can reverse mid-way
         self._chat_spring = motion.Spring(self, 0.0, self._set_chat_w, *motion.SPRING_LAYOUT)
         motion.install_ripples()  # every button: a drop's ring where it's pressed
+        self.tips_open = False  # "Dicas" on the status view (painting.md §7), closed at start
         self.notes: list[dict] | None = None  # None = loading
         self.notes_error = ""
         # the hints' shared store (client/gui/hints.py): the pane's folder, a scratch one in a test
@@ -372,6 +375,7 @@ class MainWindow(QWidget):
         self.chat = ChatView()
         self.chat.coach = self.coach
         self.chat.send_requested.connect(self.chat_send_requested.emit)
+        self.chat.screen_send_requested.connect(self.chat_screen_requested.emit)
         self.chat.mic_requested.connect(self.chat_mic_requested.emit)
         self.settings.advanced.links_cleared.connect(lambda: self.chat.set_links([]))
         self.chat.game_requested.connect(self.game_pick_requested.emit)
@@ -390,6 +394,11 @@ class MainWindow(QWidget):
         # key tiles of the Ombri view, for ~12 s after a potion recipe question.
         self.recipe = RecipeOverlay(root)
         self.recipe.changed.connect(self._refresh)
+        # Minecraft mode (owner, 2026-12-02): a pixel sky behind Ombri on the status
+        # view while the game is Minecraft (client/gui/pixel_sky.py). Under every
+        # other child of the root, so the pages draw over it; it never takes the mouse.
+        self.sky = PixelSky(root, BG)
+        self.sky.lower()
         for orb in (self.s_orb, self.w_orb):
             # Hidden while the glass is out (the drop IS the orb: one shape, never two),
             # the room kept so nothing under it moves.
@@ -501,10 +510,10 @@ class MainWindow(QWidget):
         page = QWidget()
         col = QVBoxLayout(page)
         col.setContentsMargins(20, 0, 20, 0)
-        col.setSpacing(14)
+        col.setSpacing(9)  # the column is full: see the status page check in eval/minecraft_sky_harness.py
 
         hero = QVBoxLayout()
-        hero.setSpacing(8)
+        hero.setSpacing(4)
         # The glow reaches 124 px at the top of the pulse; a smaller box cuts it into a square.
         eyes = indicator.custom()
         size = {"shadow": (132, 60), "eyes": (104, 40)}.get(indicator.STYLE)
@@ -515,9 +524,20 @@ class MainWindow(QWidget):
         if not eyes:
             hero.addSpacing(-34)  # the sphere's glow box is taller than the sphere
         hero.addWidget(self.s_state)
-        self.s_hint = _label(size=14, color=TEXT_2)
-        self.s_hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        hero.addWidget(self.s_hint)
+        # "Dicas" (painting.md §7): the hero is the orb and one state line; under it,
+        # where the hint line was, one quiet line that is the disclosure - closed it
+        # says "Dicas ▸", open it IS the hint line ("Aperte F8 e faça sua pergunta ▾")
+        # and the key tiles show below. Same height either way: the column has no
+        # spare room (see _teach), so nothing moves.
+        self.s_hint = _label(size=14, color=TEXT_2)  # the hint's words; shown through s_tips_btn
+        self.s_hint.setParent(page)
+        self.s_hint.hide()
+        self.s_tips_btn = QPushButton()
+        self.s_tips_btn.setObjectName("textlink")
+        self.s_tips_btn.setStyleSheet("font-size: 14px;")
+        self.s_tips_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.s_tips_btn.clicked.connect(lambda: self.set_tips_open(not self.tips_open))
+        hero.addWidget(self.s_tips_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         col.addLayout(hero)
 
         chip, self.s_dot, self.s_conn = self._conn_chip()
@@ -525,7 +545,7 @@ class MainWindow(QWidget):
 
         game = _card()
         g = QVBoxLayout(game)
-        g.setContentsMargins(16, 14, 16, 14)
+        g.setContentsMargins(16, 12, 16, 12)
         g.setSpacing(4)
         self.s_game_caps = _label(name="caps")
         self.s_game = _label(size=16, weight=600)
@@ -548,7 +568,7 @@ class MainWindow(QWidget):
         usage = _card()
         self.s_usage_card = usage  # `recipe_in_chat` hangs from its bottom edge, just over the strip
         u = QVBoxLayout(usage)
-        u.setContentsMargins(16, 14, 16, 14)
+        u.setContentsMargins(16, 12, 16, 12)
         u.setSpacing(10)
         top = QHBoxLayout()
         self.s_usage_caps = _label(name="caps")
@@ -566,12 +586,20 @@ class MainWindow(QWidget):
         u.addWidget(self.s_bar)
         col.addWidget(usage)
 
-        # the key tiles' row in a box of its own (the brewing strip takes its rectangle)
+        # "Dicas" (painting.md §7): the hint line and the key tiles under a disclosure,
+        # closed by default. Closed, its room stays (retain size): nothing below moves
+        # when it opens, the footer hints keep their place, and the brewing strip still
+        # takes the key tiles' rectangle without opening it.
         self.s_keys_box = QWidget()
         self.s_keys = QGridLayout(self.s_keys_box)
         self.s_keys.setContentsMargins(0, 0, 0, 0)
         self.s_keys.setSpacing(8)
-        col.addWidget(self.s_keys_box)
+        self.s_tips = self.s_keys_box  # the disclosure's body: the key tiles' row, its room always kept
+        policy = self.s_tips.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.s_tips.setSizePolicy(policy)
+        self.s_tips.hide()
+        col.addWidget(self.s_tips)
 
         # "Conversar com o Ombri" (docs/chat_redesign.md): the chat opens beside this column.
         self.s_chat = QPushButton()
@@ -609,7 +637,7 @@ class MainWindow(QWidget):
 
         voice = _card()
         v = QHBoxLayout(voice)
-        v.setContentsMargins(16, 12, 12, 12)
+        v.setContentsMargins(16, 10, 12, 10)
         v.setSpacing(12)
         vcol = QVBoxLayout()
         vcol.setSpacing(2)
@@ -709,7 +737,7 @@ class MainWindow(QWidget):
         for i, (cap, label) in enumerate(tiles):
             tile = _card()
             t = QVBoxLayout(tile)
-            t.setContentsMargins(4, 10, 4, 10)
+            t.setContentsMargins(4, 6, 4, 6)
             t.setSpacing(6)
             key = _label(cap, name="keycap")
             key.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -757,8 +785,10 @@ class MainWindow(QWidget):
         if self.usage:
             count, cap = self.usage
             left = max(0, cap - count)
-            self.s_usage.setText(f"<b>~{questions(left)}</b> <span style='color:{TEXT_2}'>"
-                                 f"{ui(L, 'usage_left', cap=questions(cap))}</span>")
+            # "usos" (owner 2026-12-03): the real count, not a guess in questions - Ombri does
+            # more than answer questions now (videos, mods, skins), and a question spends ~4
+            self.s_usage.setText(f"<b>{left}</b> <span style='color:{TEXT_2}'>"
+                                 f"{ui(L, 'usage_left', cap=cap)}</span>")
             self.s_bar.setValue(round(100 * left / cap) if cap else 0)
         else:
             self.s_usage.setText(f"<span style='color:{TEXT_2}'>—</span>")
@@ -767,6 +797,8 @@ class MainWindow(QWidget):
         self.s_voice_caps.setText(ui(L, "voice"))
         self.s_voice.setText(self.voice_label)
         self.s_settings.setText(ui(L, "settings"))
+        self.s_tips_btn.setText(self.s_hint.text() if self.tips_open else ui(L, "tips_toggle"))
+        set_chevron(self.s_tips_btn, "down" if self.tips_open else "right", 9)
         self.s_notes.setText(ui(L, "notes_button"))
         self.s_notes.setVisible(self.notes_enabled)
         self.s_build.setText(ui(L, "guide_button"))
@@ -794,11 +826,27 @@ class MainWindow(QWidget):
         # the strip shows on the Ombri view only (its clock runs on either way); the
         # key tiles under it step aside meanwhile, their room kept
         self.recipe.setVisible(self.view == "ombri" and index == 1 and self.recipe.active)
+        self.sky.set_active(self.view == "ombri" and index == 1 and is_minecraft(self.game))
+        if self.sky.active:
+            QTimer.singleShot(0, self._place_sky)  # after the page's layout has settled
         self._show_key_tiles(not self.recipe.active)
         if self.recipe.isVisible():
             self._place_recipe()
             self.recipe.raise_()
         self._teach()
+
+    def set_tips_open(self, on: bool) -> None:
+        """The "Dicas" disclosure: the hint line and the key tiles."""
+        self.tips_open = on
+        self._show_tips(on)
+        self._refresh()
+
+    def _show_tips(self, on: bool) -> None:
+        if on == (not self.s_tips.isHidden()):
+            return
+        self.s_tips.setVisible(on)
+        if on:
+            motion.fade_in(self.s_tips, rise=4)
 
     def _home_shown(self) -> bool:
         """The status page of the home column is what the player sees now."""
@@ -1003,6 +1051,8 @@ class MainWindow(QWidget):
         if obj is self.stack and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
             # The stack sits inside the home column now: map it into the root.
             self._place_recipe()
+            if self.sky.active:
+                self._place_sky()
         return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ the brewing strip
@@ -1011,12 +1061,29 @@ class MainWindow(QWidget):
         button there), mapped into the root; the stack's middle when that
         row has no geometry yet."""
         page = self.stack.widget(1)
-        rect = self.s_keys_box.geometry() if page is not None else QRect()
+        rect = QRect()
+        if page is not None:
+            # "Dicas" (painting.md §7) keeps its room open or closed; the key tiles are
+            # the bottom of that room, the tiles' own height - read from the room, which
+            # the column always lays out (the tiles' own geometry lags while it's closed)
+            box = self.s_tips.geometry()
+            h = self.s_keys_box.sizeHint().height()
+            if box.isValid() and box.height() >= h > 0:
+                rect = QRect(box.left(), box.bottom() + 1 - h, box.width(), h)
         if page is not None and rect.isValid() and rect.height() > 0:
             top_left = page.mapTo(self.root, rect.topLeft())
             return QRect(top_left, rect.size())
         top_left = self.stack.mapTo(self.root, QPoint(0, 0))
         return QRect(top_left.x(), top_left.y() + self.stack.height() // 2 - 40, self.stack.width(), 80)
+
+    def _place_sky(self) -> None:
+        """From under the title bar down to just above the state line ("Pronto"),
+        so the hills end before any text: the words sit on the plain window."""
+        top = self.titlebar.geometry().bottom() + 1
+        bottom = self.s_state.mapTo(self.root, QPoint(0, 0)).y() - 6
+        if bottom - top < 80:  # not laid out yet
+            bottom = top + 190
+        self.sky.setGeometry(0, top, WINDOW_W, bottom - top)
 
     def _place_recipe(self) -> None:
         rect = self._recipe_rect()
@@ -1053,8 +1120,8 @@ class MainWindow(QWidget):
         super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ chat
-    def chat_question(self, text: str, game: str | None = None) -> None:
-        self.chat.add_question(text, game)
+    def chat_question(self, text: str, game: str | None = None, turn_id: str = "") -> None:
+        self.chat.add_question(text, game, turn_id)
 
     def chat_answer(self, piece: str) -> None:
         self.chat.append_answer(piece)

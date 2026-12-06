@@ -29,8 +29,15 @@ it is; see CLAUDE.md on the "Minecraft." key split).
             (1.21.120+), else the old LocalState folder of the Store package.
             Lower-cased with an underscore: "pt_br".
 
-Only those three short values leave the PC - never a path, never the command
-line. The command line of a Java game carries the player's session token
+  loader    (2026-12-03, for mod installs - client/mod_install.py) "fabric" /
+            "quilt" / "neoforge" / "forge" from the command line's own marks
+            (the loader's main class or its --fml.* arguments, any launcher),
+            else from the version id; None = none seen.
+
+Only those four short values leave the PC - never a path, never the command
+line. Two more stay on this PC for the installer (`java_install_target()`):
+the game folder and whether the official launcher started the game (its
+-Dminecraft.launcher.brand=minecraft-launcher). The command line of a Java game carries the player's session token
 (--accessToken), username, UUID and XUID: `pick_java_args()` keeps the two
 values it needs (the version id, the game folder - the folder only to find
 options.txt) and drops the rest at once; nothing of it is logged or stored.
@@ -80,6 +87,30 @@ _PACKAGE_VERSION_RE = re.compile(r"_(\d+)\.(\d+)\.(\d+)\.(\d+)_")
 _LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?$")
 _OPTIONS_KEYS = {"java": "lang", "bedrock": "game_language"}
 _WINDOWS_APPS = ("microsoft.minecraftuwp_", "microsoft.minecraftwindowsbeta_")
+# the loader's own marks on a Java command line, checked in this order (NeoForge
+# before Forge: a NeoForge line also says "forge" in places)
+_LOADER_MARKS = (
+    ("quilt", ("org.quiltmc.loader",)),
+    ("fabric", ("net.fabricmc.loader",)),
+    ("neoforge", ("--fml.neoforgeversion", "neoforgeclient", "net.neoforged")),
+    ("forge", ("--fml.forgeversion", "forgeclient", "net.minecraftforge")),
+)
+OFFICIAL_BRAND = "-dminecraft.launcher.brand=minecraft-launcher"
+# Which launcher started a Java game, from marks on its command line (the
+# launcher's folder or brand in a path or a -D flag): checked in this order,
+# only the key is kept. A line with none of them is "official" (Mojang's brand)
+# or "other" - never a guess (owner, 2026-12-03: skins go where the player plays).
+LAUNCHER_MARKS = (
+    ("tlauncher", ("tlauncher",)),
+    ("sklauncher", ("sklauncher",)),
+    ("prism", ("prismlauncher",)),
+    ("multimc", ("multimc",)),
+    ("modrinth", ("modrinthapp", "com.modrinth.theseus")),
+    ("curseforge", ("curseforge",)),
+    ("atlauncher", ("atlauncher",)),
+    ("gdlauncher", ("gdlauncher",)),
+    ("lunar", ("lunarclient", ".lunarclient")),
+)
 
 
 # --------------------------------------------------------------------------- pure
@@ -212,6 +243,56 @@ def pick_java_args(command_line: str | None) -> tuple[str | None, str | None]:
     return version_id, game_dir
 
 
+def loader_from_id(version_id: str | None) -> str | None:
+    """The loader a launcher's version id names: "fabric-loader-0.16.10-1.21.4"
+    -> "fabric", "quilt-loader-...", "neoforge-21.1.80", "1.21.1-forge-52.0.40";
+    None for a plain game version."""
+    v = (version_id or "").lower()
+    if v.startswith("quilt-loader") or "-quilt-" in v:
+        return "quilt"
+    if v.startswith("fabric-loader") or "-fabric-" in v:
+        return "fabric"
+    if "neoforge" in v:
+        return "neoforge"
+    if "forge" in v:
+        return "forge"
+    return None
+
+
+def loader_from_command_line(command_line: str | None) -> str | None:
+    """The loader of a running Java game, from marks every launcher keeps
+    (Prism, the Modrinth App and CurseForge name the instance, not the loader,
+    in --version); then from the version id. Nothing else is taken."""
+    if not command_line:
+        return None
+    lowered = command_line[:COMMAND_LINE_MAX_BYTES].lower()
+    for loader, marks in _LOADER_MARKS:
+        if any(m in lowered for m in marks):
+            return loader
+    version_id, _game_dir = pick_java_args(command_line)
+    return loader_from_id(version_id)
+
+
+def launcher_from_command_line(command_line: str | None) -> str | None:
+    """"official" when Mojang's launcher started the game, "other" for any
+    other launcher, None with no command line."""
+    if not command_line:
+        return None
+    return "official" if OFFICIAL_BRAND in command_line[:COMMAND_LINE_MAX_BYTES].lower() else "other"
+
+
+def launcher_name_from_command_line(command_line: str | None) -> str | None:
+    """The launcher that started a Java game: a LAUNCHER_MARKS key,
+    "official", or "other"; None with no command line. Nothing else is taken."""
+    if not command_line:
+        return None
+    lowered = command_line[:COMMAND_LINE_MAX_BYTES].lower()
+    for name, marks in LAUNCHER_MARKS:
+        if any(m in lowered for m in marks):
+            return name
+    return "official" if OFFICIAL_BRAND in lowered else "other"
+
+
 def language_from_options(text: str | None, edition: str | None) -> str | None:
     """The one language key of the edition's options.txt (Java "lang:pt_br",
     Bedrock "game_language:pt_BR"), lower-cased with an underscore; None when
@@ -238,13 +319,15 @@ def context_of(exe_path: Path | None, title: str, command_line: str | None = Non
     edition = edition_of(exe_name_of(exe_path), title)
     if edition is None:
         return None
-    version = None
+    version = loader = None
     if edition == "java":
         version_id, _game_dir = pick_java_args(command_line)
         version = java_version_from_id(version_id, year) or version_from_title(title)
+        loader = loader_from_command_line(command_line)
     elif edition == "bedrock":
         version = bedrock_version_from_package(package_full_name) or bedrock_version_from_path(exe_path)
-    return {"edition": edition, "version": version, "language": language_from_options(options_text, edition)}
+    return {"edition": edition, "version": version, "language": language_from_options(options_text, edition),
+            "loader": loader}
 
 
 def unicode_string_text(raw: bytes, base_address: int, pointer_size: int) -> str | None:
@@ -268,6 +351,24 @@ def unicode_string_text(raw: bytes, base_address: int, pointer_size: int) -> str
 # ---------------------------------------------------------------- the live path
 
 _CACHE: dict = {"key": None, "value": None, "at": 0.0}
+# kept on this PC only, for client/mod_install.py: never sent, never logged
+_TARGET: dict = {"game_dir": None, "launcher": None, "front": None, "front_at": 0.0}
+FRONT_FRESH_S = 2 * 3600  # "where you play" holds this long after the game was last read
+
+
+def java_install_target() -> tuple[str | None, str | None]:
+    """(the running Java game's folder, "official" / "other") from the last
+    read, or (None, None) - no game read yet, or Bedrock."""
+    return _TARGET["game_dir"], _TARGET["launcher"]
+
+
+def minecraft_front(now: float | None = None) -> str | None:
+    """Where the player plays Minecraft (the last game read, if fresh): "bedrock",
+    a LAUNCHER_MARKS key, "official", "other"; None when unknown."""
+    now = time.monotonic() if now is None else now
+    if _TARGET["front"] and now - _TARGET["front_at"] <= FRONT_FRESH_S:
+        return _TARGET["front"]
+    return None
 
 
 def context_for(game: str, pid: int | None, exe_path: Path | None, title: str, now: float | None = None) -> dict | None:
@@ -296,8 +397,11 @@ def _read(pid: int, exe_path: Path | None, title: str) -> dict | None:
     if edition == "java":
         command_line = _command_line(pid)
         _version_id, game_dir = pick_java_args(command_line)
+        _TARGET.update(game_dir=game_dir, launcher=launcher_from_command_line(command_line),
+                       front=launcher_name_from_command_line(command_line), front_at=time.monotonic())
         options = _read_text(_java_options_path(game_dir))  # None without the folder: no guessed file
     else:
+        _TARGET.update(front="bedrock", front_at=time.monotonic())
         package = _package_full_name(pid)
         path = _bedrock_options_path()
         options = _read_text(path) if path else None

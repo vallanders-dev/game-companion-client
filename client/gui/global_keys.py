@@ -95,7 +95,12 @@ class AsyncKeyPoller:
     A combo fires when its key goes down while its modifiers are held. Extra
     modifiers don't block it: a player holding Shift to sprint still gets F8."""
 
-    def __init__(self, key: str) -> None:
+    def __init__(self, key: str, taps: bool = True) -> None:
+        """`taps=False`: only a key-down seen by the poll fires, never the
+        "pressed since the last call" bit - Windows says not to rely on it, and
+        a stray Scroll Lock it carried switched click-through on unnoticed (the
+        owner, 2026-12-02: "I can't click anything")."""
+        self.taps = taps
         self.key = key.strip().lower()
         parsed = parse_combo(self.key)
         if parsed is None:
@@ -117,7 +122,7 @@ class AsyncKeyPoller:
             return False
         state = self._user32.GetAsyncKeyState(self._vk)
         down = bool(state & 0x8000)
-        tapped = bool(state & 0x0001)  # a tap shorter than the poll interval
+        tapped = self.taps and bool(state & 0x0001)  # a tap shorter than the poll interval
         fired = not self._was_down and (down or tapped)
         self._was_down = down
         if fired and self._mods:

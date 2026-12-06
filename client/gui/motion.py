@@ -152,7 +152,7 @@ def fade_in(widget: QWidget, ms: int = SMALL, rise: int = RISE, delay: int = 0) 
 # the window), lower = a soft overshoot (the tab pill's drop).
 SPRING_LAYOUT = (2.6, 1.0)   # the window widening: momentum, no overshoot
 SPRING_DROP = (3.4, 0.62)    # the tab pill: travels like a drop and settles
-SPRING_LEVEL = (1.4, 0.9)    # the water level in "Perguntas hoje"
+SPRING_LEVEL = (1.4, 0.9)    # the water level in "Usos hoje"
 
 
 class Spring(QObject):

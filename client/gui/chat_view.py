@@ -2,9 +2,11 @@
 (docs/chat_redesign.md, 2026-11-23; phase 1 of docs/agentic_chat.md before it).
 
 The window widens to the right and this panel opens next to the unchanged
-home column (the mascot never moves). Two tabs: **Conversa** (this run's
-turns) and **Links** (every link Ombri sent, kept on this PC by
-client/links_store.py - this module itself writes nothing).
+home column (the mascot never moves). Three tabs: **Conversa** (this run's
+turns), **Links** (every link Ombri sent, kept on this PC by
+client/links_store.py) and **Histórico** (past conversations, kept on this PC
+by client/chat_history.py through ui_process - this module itself writes
+nothing: it says a turn ended with `turn_recorded`).
 
 Look (owner, 2026-11-23): solid and dark, no gradients. Panels are near-black
 with a 1 px light hairline and a soft shadow. The player's messages are flat
@@ -23,8 +25,8 @@ A turn's life:
   3. `append_answer` pieces stream in, each fading in; then cards
      (`set_cards`), one after another.
 
-Memory only for the turns: CLAUDE.md, nothing on disk links a question to a
-player. Cards open only on a left click, only http(s), through `open_url()`
+The turns themselves live in memory; the History copy is the player's own,
+on their PC (CLAUDE.md's exception, owner 2026-12-03), never sent. Cards open only on a left click, only http(s), through `open_url()`
 (module-level so a test can replace it).
 
 Three contextual hints (client/gui/hints.py, the app-wide pass of
@@ -35,13 +37,14 @@ window's shared Hints (one hints.json); on its own the view counts in memory.
 """
 from __future__ import annotations
 
+import base64
 import html
 import time
 import webbrowser
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
     QPixmap,
@@ -51,12 +54,12 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from client.gui import hints as hints_mod, indicator, motion
-from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
+from client.gui import hints as hints_mod, motion
+from client.gui.fonts import BODY_FAMILY
 from client.gui.ui_texts import ui
 from client.gui import anim_icons
 from client.gui.build_card import BuildCard
-from client.gui.widgets import ACCENT, CONTROL, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon
+from client.gui.widgets import ACCENT, CONTROL, CREAM, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon, mix, set_chevron
 
 MAX_TURNS = 200
 MAX_CARDS_PER_TURN = 6
@@ -68,6 +71,8 @@ CHAT_W = 460             # the panel's width beside the 440 px home column
 
 CHAT_BG = "#0E0F13"
 PANEL = "#16181E"
+SIDE = 16                # the chat's side margins (painting.md §7)
+TURN_GAP = 24            # between turns
 PANEL_HOVER = "#1A1D24"
 HAIR = QColor(255, 255, 255, 18)
 HAIR_HOVER = QColor(255, 255, 255, 34)
@@ -76,6 +81,24 @@ PANEL_RADIUS = 12
 SHADOW_PAD = 6           # room around a panel for its own soft shadow
 
 STAGES = ("listening", "screen", "pensando", "pesquisando")
+
+
+# A typed question asking for the play report (painting.md §3): a closed list, checked in
+# code (principle 1). Anything else goes to the server as before.
+REPORT_PHRASES = (
+    "relatorio do meu jogo", "relatorio dos meus jogos", "relatorio detalhado", "meu relatorio de jogo",
+    "quanto eu joguei", "quanto joguei", "quantas horas eu joguei", "quantas horas joguei",
+    "my play report", "my gaming report", "how much did i play", "how long did i play", "how many hours did i play",
+    "mi informe de juego", "informe de mis juegos", "cuanto he jugado", "cuanto jugue", "cuantas horas jugue",
+    "cuantas horas he jugado",
+)
+
+
+def asks_for_report(text: str) -> bool:
+    import unicodedata
+    plain = unicodedata.normalize("NFKD", text.lower())
+    plain = " ".join("".join(ch for ch in plain if not unicodedata.combining(ch)).replace("?", " ").split())
+    return any(p in plain for p in REPORT_PHRASES)
 
 
 def open_url(url: str) -> bool:
@@ -224,26 +247,27 @@ class Panel(QFrame):
             fill = QColor(int(fill.red() + (hov.red() - fill.red()) * self._lift),
                           int(fill.green() + (hov.green() - fill.green()) * self._lift),
                           int(fill.blue() + (hov.blue() - fill.blue()) * self._lift))
-        paint_panel(p, rect, fill=fill.name(), hair=hair, radius=self._radius, shadow=1.0 + 0.4 * self._lift)
+        paint_panel(p, rect, fill=fill.name(), hair=hair, radius=self._radius, shadow=self._lift)  # shadow on hover only
         p.end()
 
 
 # ---------------------------------------------------------------------- small animated pieces
 class MiniOmbri(QWidget):
-    """The in-game orb (client/gui/overlay.py's look: indicator.draw with
-    calm=True on its dark disc) at row size - owner, 2026-11-23: the orb, not
-    the home column's mascot. While `thinking` it takes the thinking pose and a
-    short arc in the palette circles it; at rest it holds still. Its timer runs
-    only while it thinks and the window is on screen (motion.quiet)."""
+    """Ombri's mark beside an answer (painting.md §0, owner 2026-12-02 round 2):
+    a dark disc with a 1.5 px ring in the palette gradient (blue -> magenta ->
+    coral, conic). While Ombri thinks the ring spins, one turn per 1.6 s; at
+    rest it holds still. No orb face, no pulse, no glow. Its timer runs only
+    while it thinks and the window is on screen (motion.quiet)."""
 
-    BACKING = QColor(20, 22, 28, 204)  # the overlay's disc: DARK_THEME.surface_fill
+    DISC = QColor("#14161C")
+    TURN_S = 1.6
 
-    def __init__(self, size: int = 30) -> None:
+    def __init__(self, size: int = 22) -> None:
         super().__init__()
         self.setFixedSize(size, size)
         self.thinking = False
         self._t0 = time.monotonic()
-        self._arc = 0.0  # 0..1, eased in and out
+        self._angle = 90.0  # the gradient's start, degrees; frozen where it stopped
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._tick)
@@ -251,40 +275,36 @@ class MiniOmbri(QWidget):
     def set_thinking(self, on: bool) -> None:
         self.thinking = on
         if on and not self._timer.isActive():
+            self._t0 = time.monotonic() - (90.0 - self._angle) / 360.0 * self.TURN_S
             self._timer.start(16)
+        elif not on:
+            self._timer.stop()
         self.update()
 
+    def angle(self) -> float:
+        return self._angle
+
     def _tick(self) -> None:
-        target = 1.0 if self.thinking else 0.0
-        self._arc += (target - self._arc) * 0.12
-        if not self.thinking and self._arc < 0.02:
-            self._arc = 0.0
-            self._timer.stop()
-        if motion.quiet(self):
+        self._angle = (90.0 - (time.monotonic() - self._t0) * 360.0 / self.TURN_S) % 360.0
+        if motion.quiet(self) or not motion.enabled():
             return
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtGui import QConicalGradient
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        t = time.monotonic() - self._t0
         c = QPointF(self.width() / 2, self.height() / 2)
-        state = "pensando" if self.thinking else "idle"
-        if indicator.custom():
-            # a little inside the widget, so the thinking arc circles the disc
-            indicator.draw(p, c, self.width() - 7, state, t, calm=True, backing=self.BACKING)
-        if self._arc > 0.01:
-            r = self.width() / 2 - 1.5
-            grad = QLinearGradient(QPointF(0, 0), QPointF(self.width(), self.height()))
-            for stop, col in ((0.0, OK_GREEN), (0.55, MAGENTA), (1.0, ACCENT)):
-                q = QColor(col)
-                q.setAlphaF(0.9 * self._arc)
-                grad.setColorAt(stop, q)
-            pen = QPen(QBrush(grad), 1.8)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
-            start = -(t * 360 / 1.6) % 360
-            p.drawArc(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), int(start * 16), int(80 * 16))
+        r = self.width() / 2 - 1.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self.DISC)
+        p.drawEllipse(c, r, r)
+        grad = QConicalGradient(c, self._angle)
+        for stop, col in ((0.0, OK_GREEN), (0.33, MAGENTA), (0.66, ACCENT), (1.0, OK_GREEN)):
+            grad.setColorAt(stop, QColor(col))
+        p.setPen(QPen(QBrush(grad), 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c, r, r)
         p.end()
 
 
@@ -388,6 +408,7 @@ class IconButton(QPushButton):
         self.setToolTip(tip)
         self.setObjectName("iconbtn")
         self._color = TEXT_3
+        self.rest = TEXT_3  # the colour it goes back to (a 👍 stays green)
         self._shown = icon
         # the icon animates once per hover (client/gui/anim_icons.py)
         self._player = anim_icons.HoverPlayer(self, icon, lambda: self._set_icon(self._color, self._shown))
@@ -404,21 +425,29 @@ class IconButton(QPushButton):
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        self._set_icon(TEXT_3, self._shown)
+        self._set_icon(self.rest, self._shown)
         super().leaveEvent(event)
+
+    def set_rest(self, color: str) -> None:
+        self.rest = color
+        self._set_icon(color, self._shown)
 
     def flash_check(self) -> None:
         self._set_icon(OK_GREEN, "check")
-        QTimer.singleShot(1200, self, lambda: self._set_icon(TEXT_3))
+        QTimer.singleShot(1200, self, lambda: self._set_icon(self.rest))
 
 
 # ---------------------------------------------------------------------- cards
 class ChatCard(Panel):
     """One card under an answer: the kind's icon, the title and the site. A
-    left click opens the URL in the browser; nothing happens before that."""
+    left click opens the URL in the browser; nothing happens before that. A
+    single YouTube video also gets "No painel": it plays in the in-game pane
+    (client/video_player.py) - `pane_handler(url, title)`, set by ChatView."""
+
+    pane_handler = None
 
     def __init__(self, card: dict, lang: str, thumb: QImage | None = None) -> None:
-        super().__init__(hover=bool(card["url"]), fill="#111318", radius=10)
+        super().__init__(hover=bool(card["url"]), fill=PANEL, radius=10)
         self.setObjectName("chatlink")  # painted by Panel; no style-sheet frame
         self.card = card
         self.url: str = card["url"]
@@ -478,6 +507,19 @@ class ChatCard(Panel):
         col.addWidget(self.site)
         col.addStretch(1)
         row.addLayout(col, 1)
+        if self.kind == "video" and ChatCard.pane_handler is not None and _is_youtube_video(self.url):
+            pane = QPushButton("  " + ui(lang, "chat_card_pane"))
+            pane.setObjectName("cardpane")
+            pane.setIcon(line_icon("play", "#14161C", 12))
+            pane.setCursor(Qt.CursorShape.PointingHandCursor)
+            pane.setToolTip(ui(lang, "chat_card_pane_tip"))
+            pane.setFixedHeight(26)
+            pane.setStyleSheet(f"QPushButton#cardpane {{ background: {CREAM}; color: #14161C; border: none;"
+                               " border-radius: 13px; padding: 0 10px; font-size: 11px; font-weight: 600; }"
+                               "QPushButton#cardpane:hover { background: #FFFFFF; }")
+            handler = ChatCard.pane_handler
+            pane.clicked.connect(lambda *_: handler(self.url, self.card["title"]))
+            row.addWidget(pane, 0, Qt.AlignmentFlag.AlignVCenter)
         if self.url:
             ext = QLabel()
             ext.setPixmap(line_icon("link", TEXT_3, 14).pixmap(14, 14))
@@ -497,21 +539,120 @@ class ChatCard(Panel):
             print(f"[chat] não consegui abrir {self.url!r}: {exc}", flush=True)
 
 
+def _is_youtube_video(url: str) -> bool:
+    from client.video_player import video_id_of
+
+    return video_id_of(url) is not None
+
+
 # ---------------------------------------------------------------------- one turn
-def _avatar(letter: str) -> QLabel:
-    lab = QLabel(letter)
-    lab.setFixedSize(24, 24)
-    lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    lab.setStyleSheet(f"background: {CONTROL}; color: {TEXT}; border-radius: 12px; font-size: 11px; font-weight: 600;")
-    return lab
+BUBBLE_MAX = 0.78   # the question bubble's widest, a share of the turn (painting.md §7)
+ACTIONS_MS = 120    # the hover actions' fade
+
+
+class QuestionBubble(QFrame):
+    """The player's question: a right-aligned bubble in CONTROL, radius 16
+    with the bottom-right corner at 4, padding 10 x 14, 14 px text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(14, 10, 14, 10)
+        self.label = QLabel()
+        self.label.setWordWrap(True)
+        self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.addWidget(self.label)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect())
+        big, small = 16.0, 4.0
+        path = QPainterPath()
+        path.moveTo(r.left() + big, r.top())
+        path.lineTo(r.right() - big, r.top())
+        path.quadTo(r.right(), r.top(), r.right(), r.top() + big)
+        path.lineTo(r.right(), r.bottom() - small)
+        path.quadTo(r.right(), r.bottom(), r.right() - small, r.bottom())
+        path.lineTo(r.left() + big, r.bottom())
+        path.quadTo(r.left(), r.bottom(), r.left(), r.bottom() - big)
+        path.lineTo(r.left(), r.top() + big)
+        path.quadTo(r.left(), r.top(), r.left() + big, r.top())
+        p.fillPath(path, QColor(CONTROL))
+        p.end()
+
+
+class _Fader(QWidget):
+    """A row that fades in on hover and out after (opacity 0 <-> 1, 120 ms)
+    and keeps its room, so nothing jumps when it shows."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        self.effect = QGraphicsOpacityEffect(self)
+        self.effect.setOpacity(0.0)
+        self.setGraphicsEffect(self.effect)
+        self.level = 0.0
+
+    def fade_to(self, to: float) -> None:
+        def step(v: float) -> None:
+            self.level = v
+            self.effect.setOpacity(v)
+        motion.tween(self, self.level, to, ACTIONS_MS, step)
+
+
+class AnswerArea(QWidget):
+    """Ombri's answer: no box (painting.md §0/§7). The mark at the left
+    margin, then the text column. Reports hover so the turn can show its
+    actions."""
+
+    hovered = Signal(bool)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.hovered.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.hovered.emit(False)
+        super().leaveEvent(event)
+
+
+SKIN_PREVIEW_H = 190  # the 3D views and the 64x64 file (server/skins.preview), ~330 px wide
+# The work phrases while a skin is drawn (server turn_state.detail): the ring turns and one
+# phrase after another says what is really happening (owner, 2026-12-03). ui_texts keys.
+WORK_KINDS = ("skin_draw", "skin_review", "skin_edit")
+WORK_STEP_MS = 2600
+
+
+def _esc(text) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _size_text(n_bytes: int, lang: str = "pt") -> str:
+    """"1,2 MB" (pt/es) / "1.2 MB" (en), with a no-break space: never split over two lines."""
+    mb = n_bytes / (1024 * 1024)
+    text = f"{max(1, round(n_bytes / 1024))} KB" if mb < 1 else f"{mb:.1f} MB"
+    return text.replace(".", ",") if lang != "en" else text
 
 
 class ChatTurn(QWidget):
-    """One question (a flat row) and Ombri's answer (a panel that is first the
-    thinking row, then the streamed answer, then its cards)."""
+    """One question (a right-aligned bubble; the time and "editar" on hover)
+    and Ombri's answer (no box: the mark, the stage while thinking, then the
+    streamed text, its cards, and copy / outra resposta / 👍 👎 on hover)."""
 
     copy_done = Signal()
-    confirm = Signal(bool)  # the typed note's "Sim, guardar" / "Não"
+    confirm = Signal(bool)          # the typed note's "Sim, guardar" / "Não"
+    mods_answered = Signal(str)     # "mods_install:<i>" / "mods_cancel" (a Minecraft install card)
+    skin_save_requested = Signal()  # the skin card's "Salvar skin"
+    skin_add_requested = Signal()   # "Colocar": into the launcher's skin library (client/skin_install.py)
+    skin_skip_requested = Signal()  # "Agora não"
+    rated = Signal(str, int)  # (turn id, 1 | -1 | 0): the 👍 / 👎, sent to the server (server/feedback.py)
+    retry_requested = Signal(str)   # "outra resposta": the same question again
+    edit_requested = Signal(str)    # "editar": the question back in the box
 
     def __init__(self, question: str, game: str | None, lang: str, typed: bool = False) -> None:
         super().__init__()
@@ -523,81 +664,159 @@ class ChatTurn(QWidget):
         self.cards: list[dict] = []
         self.stage = ""          # one of STAGES while thinking, "" once the answer started
         self.finished = False
+        self.rating = 0          # 👍 = 1, 👎 = -1, sent with the turn id (server/feedback.py)
+        self.turn_id = ""        # the server's turn id (add_question); a turn without one rates locally only
+        self.local = False       # drawn on this PC only (the play report): no "outra resposta"
         self._piece_start = 0    # where the newest piece starts in answer_text (for its fade-in)
         self._piece_alpha = 1.0
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(6)
+        col.setSpacing(8)   # question -> answer
 
-        # The question row: avatar, "Você", time; the text under it.
+        # The question: a bubble at the right; its time and "editar" under it on hover.
         self.q_row = QWidget()
         q = QVBoxLayout(self.q_row)
-        q.setContentsMargins(SHADOW_PAD + 4, 4, SHADOW_PAD + 4, 2)
-        q.setSpacing(4)
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        head.addWidget(_avatar(ui(lang, "chat_you")[:1]))
-        head.addWidget(_label(ui(lang, "chat_you"), size=13, weight=600))
-        self.q_time = _label(time.strftime("%H:%M"), size=12, color=TEXT_3)
-        head.addWidget(self.q_time)
-        head.addStretch(1)
-        q.addLayout(head)
-        self.question = QLabel()
-        self.question.setWordWrap(True)
-        self.question.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.question.setContentsMargins(32, 0, 0, 0)
-        self.question.setStyleSheet(f"font-size: 14px; color: {TEXT};")
-        q.addWidget(self.question)
+        q.setContentsMargins(0, 0, 0, 0)
+        q.setSpacing(3)
+        line = QHBoxLayout()
+        line.setContentsMargins(0, 0, 0, 0)
+        line.addStretch(1)
+        self.bubble = QuestionBubble()
+        self.question = self.bubble.label
+        line.addWidget(self.bubble)
+        q.addLayout(line)
+        self.q_meta = _Fader()
+        meta = QHBoxLayout(self.q_meta)
+        meta.setContentsMargins(0, 0, 4, 0)
+        meta.setSpacing(6)
+        meta.addStretch(1)
+        self.q_time = _label(time.strftime("%H:%M"), size=11, color=TEXT_3)
+        meta.addWidget(self.q_time)
+        self.edit_btn = QPushButton(ui(lang, "chat_edit"))
+        self.edit_btn.setObjectName("textlink")
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.question_text))
+        meta.addWidget(self.edit_btn)
+        q.addWidget(self.q_meta)
+        self.q_row.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.q_row.installEventFilter(self)
         col.addWidget(self.q_row)
         self.set_question(question)
 
-        # Ombri's panel.
-        self.answer_card = Panel()
-        a = QVBoxLayout(self.answer_card)
-        a.setContentsMargins(SHADOW_PAD + 12, SHADOW_PAD + 8, SHADOW_PAD + 12, SHADOW_PAD + 10)
+        # Ombri's answer: the mark, then the column.
+        self.answer_card = AnswerArea()
+        self.answer_card.hovered.connect(self._answer_hover)
+        row = QHBoxLayout(self.answer_card)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        self.mini = MiniOmbri(22)
+        row.addWidget(self.mini, 0, Qt.AlignmentFlag.AlignTop)
+        a = QVBoxLayout()
+        a.setContentsMargins(0, 2, 0, 0)
         a.setSpacing(6)
+        row.addLayout(a, 1)
         head = QHBoxLayout()
         head.setSpacing(8)
-        self.mini = MiniOmbri(30)
-        head.addWidget(self.mini)
-        head.addWidget(_label(ui(lang, "chat_ombri"), size=13, weight=600))
         self.stage_label = ShimmerLabel()
         head.addWidget(self.stage_label)
-        head.addStretch(1)
         self.dots = StepDots()
         head.addWidget(self.dots)
-        self.copy_btn = IconButton("copy", ui(lang, "chat_copy"))
-        self.copy_btn.clicked.connect(self._copy)
-        self.copy_btn.hide()
-        head.addWidget(self.copy_btn)
-        a.addLayout(head)
+        head.addStretch(1)
+        self.stage_row = QWidget()
+        self.stage_row.setLayout(head)
+        head.setContentsMargins(0, 1, 0, 0)
+        a.addWidget(self.stage_row)
         self.answer = QLabel()
         self.answer.setWordWrap(True)
         self.answer.setTextFormat(Qt.TextFormat.RichText)
         self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.answer.setContentsMargins(34, 0, 0, 0)
         self.answer.setStyleSheet(f"font-size: 14px; color: {TEXT};")
         self.answer.hide()
         a.addWidget(self.answer)
+        # A long wait after the first words (a skin is drawn for ~40 s after "Vou desenhar…"):
+        # the ring keeps turning and phrases of the work go by here (set_work).
+        self.work_label = ShimmerLabel()
+        self.work_label.hide()
+        a.addWidget(self.work_label)
+        self._work: list[str] = []
+        self._work_i = 0
+        self._work_timer = QTimer(self)
+        self._work_timer.timeout.connect(self._next_work)
         # the brewing strip (client/gui/recipe_strip.py): part of the answer, it stays here
         self.recipe_host = QWidget()
         self.recipe_row = QHBoxLayout(self.recipe_host)
-        self.recipe_row.setContentsMargins(30, 2, 0, 2)
+        self.recipe_row.setContentsMargins(0, 2, 0, 2)
         self.recipe_row.setSpacing(0)
         self.recipe_host.hide()
         self.recipe: dict | None = None
         a.addWidget(self.recipe_host)
         self.cards_host = QWidget()
         self.cards_grid = QGridLayout(self.cards_host)
-        self.cards_grid.setContentsMargins(28, 2, 0, 0)
-        self.cards_grid.setSpacing(0)
+        self.cards_grid.setContentsMargins(0, 12 - SHADOW_PAD, 0, 0)   # a 12 px gap over the cards
+        self.cards_grid.setHorizontalSpacing(0)
+        self.cards_grid.setVerticalSpacing(0)
         self.cards_host.hide()
         a.addWidget(self.cards_host)
+        self.extra_host = QWidget()   # a local card (the play report), drawn on this PC only
+        self.extra_row = QVBoxLayout(self.extra_host)
+        self.extra_row.setContentsMargins(0, 4, 0, 0)
+        self.extra_host.hide()
+        a.addWidget(self.extra_host)
         self.note_row = QWidget()  # the "Guardo?" buttons of a typed note (set_confirm)
         self.note_row.hide()
         a.addWidget(self.note_row)
+        self.mods_row = QWidget()  # a Minecraft install: what goes in, "Instalar" / "Agora não" (set_mods)
+        self.mods_row.hide()
+        a.addWidget(self.mods_row)
+        self.skin_row = QWidget()  # a skin Ombri drew: front/back preview and "Salvar skin" (set_skin)
+        self.skin_row.hide()
+        a.addWidget(self.skin_row)
+        # The actions: copy · outra resposta · 👍 👎 (26 px icon buttons), on hover only.
+        self.actions = _Fader()
+        acts = QHBoxLayout(self.actions)
+        acts.setContentsMargins(0, 0, 0, 0)
+        acts.setSpacing(2)
+        self.copy_btn = IconButton("copy", ui(lang, "chat_copy"))
+        self.copy_btn.clicked.connect(self._copy)
+        self.retry_btn = IconButton("retry", ui(lang, "chat_retry"))
+        self.retry_btn.clicked.connect(lambda: self.retry_requested.emit(self.question_text))
+        self.up_btn = IconButton("thumb_up", ui(lang, "chat_good"))
+        self.up_btn.clicked.connect(lambda: self._rate(1))
+        self.down_btn = IconButton("thumb_down", ui(lang, "chat_bad"))
+        self.down_btn.clicked.connect(lambda: self._rate(-1))
+        for b in (self.copy_btn, self.retry_btn, self.up_btn, self.down_btn):
+            acts.addWidget(b)
+        self.time_label = _label("", size=11, color=TEXT_3)
+        acts.addSpacing(6)
+        acts.addWidget(self.time_label)
+        acts.addStretch(1)
+        self.actions.hide()
+        a.addWidget(self.actions)
         col.addWidget(self.answer_card)
         self.set_stage("pensando" if question else "listening")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - the bubble's widest: 78 % of the turn
+        self.bubble.setMaximumWidth(max(80, int(self.width() * BUBBLE_MAX)))
+        super().resizeEvent(event)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - the question's hover shows its meta line
+        if obj is self.q_row and event.type() in (QEvent.Type.HoverEnter, QEvent.Type.HoverLeave):
+            self.q_meta.fade_to(1.0 if event.type() == QEvent.Type.HoverEnter and self.question_text else 0.0)
+        return super().eventFilter(obj, event)
+
+    def _answer_hover(self, on: bool) -> None:
+        self.actions.fade_to(1.0 if on else 0.0)
+
+    def _rate(self, value: int) -> None:
+        """👍 / 👎 (a second click takes it back): shown here and sent to the
+        server, which marks the exchange for the next answer and keeps the
+        rating with no tester id for the fact-check (server/feedback.py)."""
+        self.rating = 0 if self.rating == value else value
+        self.up_btn.set_rest(OK_GREEN if self.rating == 1 else TEXT_3)
+        self.down_btn.set_rest(ACCENT if self.rating == -1 else TEXT_3)
+        if self.turn_id:
+            self.rated.emit(self.turn_id, self.rating)
 
     # ---------------------------------------------------------------- the question
     def set_question(self, text: str) -> None:
@@ -626,13 +845,56 @@ class ChatTurn(QWidget):
         self.stage_label.set_text(ui(self.lang, f"chat_stage_{stage}"), shimmer=True)
         self.mini.set_thinking(True)
 
+    def set_work(self, kind: str) -> None:
+        """The phrases of a long job ("skin_draw": "Rascunhando…", "Apagando
+        imperfeições…"), one every WORK_STEP_MS, with the ring turning, until
+        its result (set_skin) or the end of the turn."""
+        if self.finished or kind not in WORK_KINDS:
+            return
+        self._work = [p for p in ui(self.lang, f"chat_work_{kind}").split("|") if p]
+        self._work_i = 0
+        if not self._work:
+            return
+        self.work_label.set_text(self._work[0], shimmer=True)
+        if self.work_label.isHidden():
+            self.work_label.show()
+            motion.fade_in(self.work_label, rise=0)
+        self.mini.set_thinking(True)
+        self._work_timer.start(WORK_STEP_MS)
+
+    def _next_work(self) -> None:
+        if not self._work:
+            return
+        self._work_i += 1
+        if self._work_i >= len(self._work):  # the first phrase opens the job; the rest go round
+            self._work_i = 1 if len(self._work) > 1 else 0
+        self.work_label.set_text(self._work[self._work_i], shimmer=True)
+
+    def stop_work(self) -> None:
+        if not self._work and self.work_label.isHidden():
+            return
+        self._work = []
+        self._work_timer.stop()
+        self.work_label.hide()
+        if not self.stage:
+            self.mini.set_thinking(False)
+
+    @property
+    def working(self) -> bool:
+        return bool(self._work)
+
     def _settle(self) -> None:
         self.stage = ""
+        self.stop_work()
         self.mini.set_thinking(False)
         self.dots.set_step(3, done=True)
         self.dots.hide()
         self.stage_label.set_text(time.strftime("%H:%M"), shimmer=False)
+        self.stage_row.hide()  # the stage was the first line while thinking; the time moves to the actions
+        self.time_label.setText(time.strftime("%H:%M"))
         self.copy_btn.setVisible(bool(self.answer_text))
+        self.retry_btn.setVisible(not self.local and bool(self.question_text))
+        self.actions.setVisible(bool(self.answer_text))
 
     @property
     def thinking(self) -> bool:
@@ -658,11 +920,11 @@ class ChatTurn(QWidget):
         old = html.escape(self.answer_text[:self._piece_start])
         new = html.escape(self.answer_text[self._piece_start:])
         if self._piece_alpha >= 0.999 or not new:
-            self.answer.setText(old + new)
+            self.answer.setText(f"<div style='line-height:155%'>{old}{new}</div>")
             return
         c = QColor(TEXT)
-        self.answer.setText(f"{old}<span style='color: rgba({c.red()},{c.green()},{c.blue()},"
-                            f"{self._piece_alpha:.2f})'>{new}</span>")
+        self.answer.setText(f"<div style='line-height:155%'>{old}<span style='color: rgba({c.red()},{c.green()},"
+                            f"{c.blue()},{self._piece_alpha:.2f})'>{new}</span></div>")
 
     def finish(self, outcome: str = "") -> None:
         """The turn is over. With no answer at all, the panel eases into a
@@ -670,6 +932,7 @@ class ChatTurn(QWidget):
         if self.finished:
             return
         self.finished = True
+        self.stop_work()
         if not self.answer_text and outcome == "note":
             # a typed note: its result line (show_note_result) is the whole answer
             self.mini.set_thinking(False)
@@ -680,6 +943,7 @@ class ChatTurn(QWidget):
             self.mini.set_thinking(False)
             self.dots.hide()
             self.stage = ""
+            self.stage_row.show()
             self.stage_label.set_text(ui(self.lang, key), shimmer=False)
         else:
             self._settle()
@@ -690,7 +954,7 @@ class ChatTurn(QWidget):
         the "Sim" (principle 3)."""
         if self.note_row.layout() is None:
             row = QHBoxLayout(self.note_row)
-            row.setContentsMargins(34, 4, 0, 0)
+            row.setContentsMargins(0, 4, 0, 0)
             row.setSpacing(8)
         row = self.note_row.layout()
         while row.count():
@@ -719,6 +983,221 @@ class ChatTurn(QWidget):
             b.setEnabled(False)
         self.confirm.emit(yes)
 
+    # ---------------------------------------------------------------- a Minecraft install (client/mod_install.py)
+    def _mods_layout(self) -> QVBoxLayout:
+        lay = self.mods_row.layout()
+        if lay is None:
+            lay = QVBoxLayout(self.mods_row)
+            lay.setContentsMargins(0, 6, 0, 0)
+            lay.setSpacing(6)
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        return lay
+
+    def set_mods(self, op: str, items: list[dict]) -> None:
+        """The plan the server found: one line per choice (name, kind, game
+        version, files, size), its "Instalar", and "Agora não". Nothing is
+        written before a click here or a spoken "sim" (principle 3)."""
+        lay = self._mods_layout()
+        for i, item in enumerate(items[:3]):
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            kind = ui(self.lang, "chat_mods_kind_" + str(item.get("kind") or "mod")) \
+                if item.get("kind") in ("mod", "shader", "resourcepack", "loader") else ""
+            bits = [f"<b>{_esc(item.get('title') or '')}</b>", kind,
+                    f"Minecraft {_esc(item.get('game_version') or '')}"]
+            n = int(item.get("files") or 0)
+            if n:
+                bits.append(ui(self.lang, "chat_mods_files", n=n).replace(" ", " ") + " · "
+                            + _size_text(int(item.get("size") or 0), self.lang))
+            if item.get("needs_loader"):
+                bits.append(ui(self.lang, "chat_mods_fabric"))
+            text = _label(" · ".join(b for b in bits if b), size=13, color=TEXT_2)
+            text.setWordWrap(True)
+            h.addWidget(text, 1)
+            btn = QPushButton(ui(self.lang, "chat_mods_install"))
+            btn.setObjectName("primary" if op == "plan" else "small")
+            btn.setFixedHeight(30)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, i=i: self._answer_mods(f"mods_install:{i}"))
+            h.addWidget(btn)
+            lay.addWidget(row)
+        no = QPushButton(ui(self.lang, "chat_mods_not_now"))
+        no.setObjectName("small")
+        no.setFixedHeight(30)
+        no.setCursor(Qt.CursorShape.PointingHandCursor)
+        no.clicked.connect(lambda: self._answer_mods("mods_cancel"))
+        bottom = QWidget()  # every row a widget: the next state clears them all
+        bh = QHBoxLayout(bottom)
+        bh.setContentsMargins(0, 0, 0, 0)
+        bh.addWidget(no)
+        bh.addStretch(1)
+        lay.addWidget(bottom)
+        self.mods_row.show()
+        motion.fade_in(self.mods_row)
+
+    def _answer_mods(self, cmd: str) -> None:
+        for b in self.mods_row.findChildren(QPushButton):
+            b.setEnabled(False)
+        self.mods_answered.emit(cmd)
+
+    def set_mods_state(self, state: str, text: str = "") -> None:
+        """"installing" (a quiet line), then "done" / "failed" (what happened and
+        the steps to play) or "cancelled"."""
+        lay = self._mods_layout()
+        line = QWidget()
+        row = QHBoxLayout(line)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        if state in ("done", "failed", "cancelled"):
+            ic = QLabel()
+            icon = {"done": ("check", OK_GREEN), "failed": ("close", ACCENT)}.get(state, ("close", TEXT_3))
+            ic.setPixmap(line_icon(icon[0], icon[1], 14, 1.0).pixmap(14, 14))  # 1.0: the tick drawn
+            ic.setAlignment(Qt.AlignmentFlag.AlignTop)
+            row.addWidget(ic)
+        words = text or ui(self.lang, {"installing": "chat_mods_installing", "cancelled": "chat_mods_cancelled"}
+                            .get(state, "chat_mods_cancelled"))
+        lab = _label(words, size=13, color=TEXT if state == "done" else TEXT_2 if state != "cancelled" else TEXT_3)
+        lab.setWordWrap(True)
+        lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        row.addWidget(lab, 1)
+        lay.addWidget(line)
+        self.mods_row.show()
+        motion.fade_in(self.mods_row, rise=0)
+
+    # ---------------------------------------------------------------- a skin Ombri drew (client/skin_save.py)
+    def set_skin(self, name: str, preview: QPixmap) -> None:
+        self.stop_work()
+        lay = self.skin_row.layout()
+        if lay is None:
+            lay = QVBoxLayout(self.skin_row)
+            lay.setContentsMargins(0, 6, 0, 0)
+            lay.setSpacing(6)
+        while lay.count():
+            w = lay.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._skin_note = None
+        self._skin_offer = None
+        pic = QLabel()
+        if not preview.isNull():
+            pic.setPixmap(preview.scaledToHeight(SKIN_PREVIEW_H, Qt.TransformationMode.FastTransformation))
+        pic.setStyleSheet(f"background: {CONTROL}; border-radius: 10px; padding: 10px;")
+        pic.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        lay.addWidget(pic)
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(8)
+        h.addWidget(_label(f"<b>{_esc(name)}</b>", size=13, color=TEXT_2))
+        btn = QPushButton(ui(self.lang, "chat_skin_save"))
+        btn.setObjectName("primary")
+        btn.setFixedHeight(30)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(self.skin_save_requested.emit)
+        h.addWidget(btn)
+        self._skin_btn = btn
+        h.addStretch(1)
+        lay.addWidget(row)
+        self.skin_row.show()
+        motion.fade_in(self.skin_row)
+
+    def set_skin_state(self, state: str, text: str, path: str = "", buttons: list[str] | None = None) -> None:
+        """The card's next step, each its own paragraph (owner, 2026-12-03):
+        "saved" (the path a link: Explorer opens on the file), "looking" (a
+        passing shimmer line), "offer" (the question + [Colocar] [Agora não]),
+        "launcher_open" (said; the buttons stay), "waiting" (a kept yes: the
+        reason, a moving "Esperando o launcher fechar…" line, [Cancelar]), "added" / "skipped" /
+        "steps" / "result_failed" (the buttons go), "failed". A "\n" in text
+        starts a new paragraph."""
+        lay = self.skin_row.layout()
+        if lay is None:
+            return
+        btn = getattr(self, "_skin_btn", None)
+        if state == "saved" and btn is not None:
+            # saved once: the button says so and stops (a second click would write "Nome (2).png")
+            btn.setText(ui(self.lang, "chat_skin_saved"))
+            btn.setObjectName("")
+            btn.setEnabled(False)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        passing = getattr(self, "_skin_note", None)  # "looking" gives way to what comes next
+        if passing is not None:
+            passing.setParent(None)
+            passing.deleteLater()
+            self._skin_note = None
+        offer = getattr(self, "_skin_offer", None)
+        if offer is not None and state not in ("launcher_open",):
+            offer.setParent(None)
+            offer.deleteLater()
+            self._skin_offer = None
+        if state == "looking":
+            line = ShimmerLabel()
+            line.set_text(text, shimmer=True)
+            self._skin_note = line
+            lay.addWidget(line)
+            motion.fade_in(line, rise=0)
+            return
+        at = lay.indexOf(offer) if offer is not None and state == "launcher_open" else lay.count()
+        paras = [p for p in str(text or "").split("\n") if p.strip()]
+        wait_line = paras.pop() if state == "waiting" and len(paras) > 1 else ""
+        for i, para in enumerate(paras):
+            color = ACCENT if state in ("failed", "result_failed", "launcher_open") else TEXT if i == 0 else TEXT_2
+            if path and str(path) in para:
+                body = _esc(para).replace(_esc(path), f"<a href='file' style='color: {TEXT}; text-decoration: underline;'>"
+                                                      f"{_esc(path)}</a>")
+                note = _label(body, size=13, color=color)
+                note.setTextFormat(Qt.TextFormat.RichText)
+                note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
+                                             | Qt.TextInteractionFlag.LinksAccessibleByMouse)
+                note.setCursor(Qt.CursorShape.PointingHandCursor)
+                note.linkActivated.connect(lambda _href, p=str(path): self._reveal(p))
+            else:
+                note = _label(para, size=13, color=color)
+                note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            note.setWordWrap(True)
+            note.setContentsMargins(0, 6 if i or lay.count() > 2 else 0, 0, 0)  # a gap: its own paragraph
+            lay.insertWidget(at, note)
+            at += 1
+            motion.fade_in(note, rise=0)
+        if wait_line:
+            # a kept yes (owner, 2026-12-03): the line moves while Ombri waits for the launcher
+            line = ShimmerLabel()
+            line.set_text(wait_line, shimmer=True)
+            self._skin_note = line
+            lay.addWidget(line)
+            motion.fade_in(line, rise=0)
+        if state in ("offer", "waiting") and buttons:
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 2, 0, 0)
+            h.setSpacing(8)
+            # offer: [Colocar] [Agora não]; waiting: [Cancelar] alone (the same "not now" signal)
+            kinds = ("add", "skip") if state == "offer" else ("skip",)
+            for kind, label in zip(kinds, buttons):
+                b = QPushButton(label)
+                b.setObjectName("primary" if kind == "add" else "small")
+                b.setFixedHeight(30)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.clicked.connect(self.skin_add_requested.emit if kind == "add" else self.skin_skip_requested.emit)
+                h.addWidget(b)
+            h.addStretch(1)
+            self._skin_offer = row
+            lay.addWidget(row)
+            motion.fade_in(row, rise=0)
+
+    @staticmethod
+    def _reveal(path: str) -> None:
+        from client import skin_save
+        skin_save.reveal(path)
+
     def show_note_result(self, saved: bool) -> None:
         """The buttons fold into one line with a tick ("Guardado") or a plain "Não guardei"."""
         row = self.note_row.layout()
@@ -730,7 +1209,8 @@ class ChatTurn(QWidget):
                 w.setParent(None)
                 w.deleteLater()
         ic = QLabel()
-        ic.setPixmap(line_icon("check" if saved else "close", OK_GREEN if saved else TEXT_3, 14).pixmap(14, 14))
+        # frame 1.0: the animated tick is still undrawn at rest (frame 0 is an empty picture)
+        ic.setPixmap(line_icon("check" if saved else "close", OK_GREEN if saved else TEXT_3, 14, 1.0).pixmap(14, 14))
         row.addWidget(ic)
         row.addWidget(_label(ui(self.lang, "chat_saved" if saved else "chat_not_saved"), size=13,
                              color=TEXT if saved else TEXT_3))
@@ -771,6 +1251,17 @@ class ChatTurn(QWidget):
     def card_widgets(self) -> list[ChatCard]:
         return [w for w in self.cards_host.findChildren(ChatCard)]
 
+    def set_extra(self, widget: QWidget) -> None:
+        """A local card under the answer (the play report)."""
+        self.extra_row.addWidget(widget)
+        self.extra_host.show()
+        motion.fade_in(widget)
+
+    def append_note(self, text: str) -> None:
+        note = _label(text, size=12, color=TEXT_3)
+        note.setWordWrap(True)
+        self.extra_row.addWidget(note)
+
     def set_recipe(self, card: dict) -> None:
         """The brewing strip under the answer (one per turn; a second card
         replaces the first). The panel shows at once, before the answer's
@@ -783,7 +1274,7 @@ class ChatTurn(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         self.recipe = card
-        strip = RecipeStrip(card, glass=False, max_w=CHAT_W - 2 * SHADOW_PAD - 60)
+        strip = RecipeStrip(card, glass=False, max_w=CHAT_W - 2 * SIDE - 40)
         self.recipe_row.addWidget(strip, 0, Qt.AlignmentFlag.AlignLeft)
         self.recipe_row.addStretch(1)
         self.recipe_host.show()
@@ -843,45 +1334,64 @@ class _ListHost(QWidget):
 
 # ---------------------------------------------------------------------- tabs
 class TabBar(QWidget):
-    """Conversa / Links with a pill that slides to the active tab, and the
-    "‹" that closes the chat."""
+    """Conversa / Links in a charcoal capsule, the active one under a coral
+    blob that moves like a drop of liquid (painting.md §6): its leading edge
+    leaves first (180 ms, OutCubic), the trailing edge follows (320 ms,
+    OutBack), so it stretches toward the new tab and snaps back into a pill,
+    with a small squash on arrival. The "‹" closes the chat."""
 
     changed = Signal(int)
     close_requested = Signal()
+    LEAD_MS, TRAIL_MS, SQUASH_MS = 180, 320, 160
+    TRAIL_WAIT_MS = 60
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(44)
+        self.setFixedHeight(52)
         row = QHBoxLayout(self)
-        row.setContentsMargins(14, 8, 10, 4)
-        row.setSpacing(4)
+        row.setContentsMargins(16, 8, 10, 4)
+        row.setSpacing(0)
         self.buttons: list[QPushButton] = []
-        for i in range(2):
+        for i, icon in enumerate(("chat", "link", "history")):
             b = QPushButton()
             b.setObjectName("tabbtn")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setFixedHeight(30)
+            b.setFixedHeight(32)
+            b.setIconSize(QSize(16, 16))
+            b.setProperty("icon_kind", icon)
             b.clicked.connect(lambda _=False, i=i: self.select(i))
+            row.addSpacing(4 if i == 0 else 0)
             row.addWidget(b)
             self.buttons.append(b)
+        row.addSpacing(4)
         row.addStretch(1)
         self.close_btn = IconButton("chevron_left", "", 30, 16)
         self.close_btn.clicked.connect(self.close_requested.emit)
         row.addWidget(self.close_btn)
         self.index = 0
-        self._pill = QRectF()
+        self._l = self._r = 0.0          # the blob's edges (x), each on its own animation
+        self._anims: dict[str, object] = {}
+        self._placed = False
+        self._squash = 0.0               # 0..1..0 on arrival
         self._bump = 0.0
+        self.moves: list[tuple[str, float, int]] = []  # (edge, to, ms) of the last move, for the harness
 
-    def set_texts(self, talk: str, links: str, close_tip: str) -> None:
+    def set_texts(self, talk: str, links: str, close_tip: str, history: str = "") -> None:
         self.buttons[0].setText(talk)
         self.buttons[1].setText(links)
+        self.buttons[2].setText(history or "History")
         self.close_btn.setToolTip(close_tip)
         f = QFont(BODY_FAMILY)
         f.setPixelSize(13)
         f.setWeight(QFont.Weight.DemiBold)
         for b in self.buttons:
-            b.setFixedWidth(QFontMetrics(f).horizontalAdvance(b.text()) + 32)
+            b.setFixedWidth(QFontMetrics(f).horizontalAdvance(b.text()) + 52)
+        self._icons()
         QTimer.singleShot(0, self, lambda: self._move_pill(animate=False))
+
+    def _icons(self) -> None:
+        for i, b in enumerate(self.buttons):
+            b.setIcon(line_icon(b.property("icon_kind"), TEXT if i == self.index else TEXT_3, 16))
 
     def select(self, index: int, emit: bool = True) -> None:
         self.index = index
@@ -889,37 +1399,85 @@ class TabBar(QWidget):
             b.setProperty("on", i == index)
             b.style().unpolish(b)
             b.style().polish(b)
+        self._icons()
         self._move_pill(animate=True)
         if emit:
             self.changed.emit(index)
 
-    def _move_pill(self, animate: bool) -> None:
-        """The pill moves like a drop (2026-11-23): its centre and width ride springs,
-        it stretches along the way it travels and thins a little, and a smaller tail
-        follows behind joined to it, so it pulls apart and merges back like water."""
-        b = self.buttons[self.index]
-        target = QRectF(b.geometry())
-        if not hasattr(self, "_px"):
-            self._px = motion.Spring(self, target.center().x(), lambda _x: self.update(), *motion.SPRING_DROP)
-            self._pw = motion.Spring(self, target.width(), lambda _x: self.update(), *motion.SPRING_DROP)
-            self._tail = motion.Spring(self, target.center().x(), lambda _x: self.update(), 2.2, 0.9)
-        self._pill_y, self._pill_h = target.y(), target.height()
-        if not animate or self._pill.isNull():
-            self._px.jump(target.center().x())
-            self._pw.jump(target.width())
-            self._tail.jump(target.center().x())
-        else:
-            self._px.to(target.center().x())
-            self._pw.to(target.width())
-            self._tail.to(target.center().x())
-        self._pill = target
-        self.update()
+    def capsule(self) -> QRectF:
+        a, b = self.buttons[0].geometry(), self.buttons[-1].geometry()
+        return QRectF(a.left() - 4, a.top() - 4, b.right() - a.left() + 9, a.height() + 8)
 
-    def _pill_paint(self, p) -> None:
-        if hasattr(self, "_px"):
-            motion.paint_drop(p, self._px, self._pw, self._tail, self._pill_y, self._pill_h)
+    def _anim(self, edge: str, to: float, ms: int, curve, record: bool = True) -> None:
+        old = self._anims.pop(edge, None)
+        if old is not None:
+            try:
+                old.stop()
+            except RuntimeError:
+                pass
+
+        def step(v: float, edge=edge) -> None:
+            setattr(self, edge, float(v))
+            self.update()
+        if record:
+            self.moves.append((edge, to, ms))
+        a = motion.tween(self, getattr(self, edge), to, ms, step, curve=curve)
+        if a is not None:
+            self._anims[edge] = a
+
+    def _move_pill(self, animate: bool) -> None:
+        target = QRectF(self.buttons[self.index].geometry())
+        if not animate or not self._placed:
+            self._trail_token = getattr(self, "_trail_token", 0) + 1
+            for a in self._anims.values():
+                try:
+                    a.stop()
+                except RuntimeError:
+                    pass
+            self._anims.clear()
+            self._l, self._r = target.left(), target.right()
+            self._placed = target.width() > 0
+            self.update()
+            return
+        self.moves = []
+        going_right = target.center().x() > (self._l + self._r) / 2
+        lead, trail = ("_r", "_l") if going_right else ("_l", "_r")
+        end = {"_l": target.left(), "_r": target.right()}
+        self._anim(lead, end[lead], self.LEAD_MS, QEasingCurve.Type.OutCubic)
+        # the trailing edge waits a beat before it follows (OutBack starts fast: without
+        # the wait the two edges move almost together and there is no stretch), and
+        # still lands at TRAIL_MS
+        self._trail_token = getattr(self, "_trail_token", 0) + 1
+        token = self._trail_token
+        self.moves.append((trail, end[trail], self.TRAIL_MS))
+        old = self._anims.pop(trail, None)
+        if old is not None:
+            try:
+                old.stop()
+            except RuntimeError:
+                pass
+
+        def follow() -> None:
+            if token == self._trail_token:
+                self._anim(trail, end[trail], self.TRAIL_MS - self.TRAIL_WAIT_MS, QEasingCurve.Type.OutBack,
+                           record=False)
+        if motion.enabled():
+            QTimer.singleShot(self.TRAIL_WAIT_MS, self, follow)
         else:
-            p.drawRoundedRect(self._pill.adjusted(0.5, 0.5, -0.5, -0.5), 15, 15)
+            follow()
+        QTimer.singleShot(self.LEAD_MS if motion.enabled() else 0, self, self._arrive)
+
+    def _arrive(self) -> None:
+        """The squash: the blob's height 100 % -> 92 % -> 100 % (160 ms)."""
+        def step(v: float) -> None:
+            self._squash = 1.0 - abs(1.0 - 2.0 * v)
+            self.update()
+        motion.tween(self, 0.0, 1.0, self.SQUASH_MS, step, curve=QEasingCurve.Type.Linear)
+
+    def blob(self) -> QRectF:
+        b = self.buttons[self.index].geometry()
+        h = b.height() * (1.0 - 0.08 * self._squash)
+        return QRectF(self._l, b.top() + (b.height() - h) / 2, max(0.0, self._r - self._l), h)
 
     def bump(self) -> None:
         """The Links count just went up: a short coral flash on its tab."""
@@ -935,17 +1493,26 @@ class TabBar(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not self._pill.isNull():
-            p.setPen(QPen(HAIR, 1))
-            p.setBrush(QColor(CONTROL))
-            self._pill_paint(p)
+        cap = self.capsule()
+        p.setPen(QPen(HAIR, 1))
+        p.setBrush(QColor(PANEL))
+        p.drawRoundedRect(cap.adjusted(0.5, 0.5, -0.5, -0.5), cap.height() / 2, cap.height() / 2)
+        if self._placed:
+            r = self.blob()
+            fill = QColor(ACCENT)
+            fill.setAlphaF(0.14)
+            edge = QColor(ACCENT)
+            edge.setAlphaF(0.55)
+            p.setPen(QPen(edge, 1))
+            p.setBrush(fill)
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), r.height() / 2, r.height() / 2)
         if self._bump > 0.01:
             b = QRectF(self.buttons[1].geometry())
             c = QColor(ACCENT)
-            c.setAlphaF(0.35 * self._bump)
+            c.setAlphaF(0.30 * self._bump)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c)
-            p.drawRoundedRect(b, 15, 15)
+            p.drawRoundedRect(b, b.height() / 2, b.height() / 2)
         p.end()
 
 
@@ -999,9 +1566,13 @@ class ChatInput(Panel):
         box.addWidget(self.edit)
         row = QHBoxLayout()
         row.setSpacing(6)
+        self.plus = PlusButton()   # painting.md §2: the quick menu's +
+        row.addWidget(self.plus)
+        self._game: str | None = None
         self.game_chip = Chip()
         self.game_chip.clicked.connect(self.game_requested.emit)
         row.addWidget(self.game_chip)
+        self.set_game(None)
         self.remember_chip = Chip(checkable=True)
         self.remember_chip.toggled.connect(self._remember_toggled)
         row.addWidget(self.remember_chip)
@@ -1021,12 +1592,17 @@ class ChatInput(Panel):
         self.lang = lang
         self.keys = dict(keys)
         self.remember_chip.setText(ui(lang, "chat_remember"))
+        self.set_game(self._game)
         self._remember_toggled(self.remember_chip.isChecked())
         self.mic.setToolTip(ui(lang, "chat_mic", ask=keys.get("ask", "F8")))
         self.send_btn.setToolTip(ui(lang, "chat_send"))
+        self.plus.setToolTip(ui(lang, "quick_tip"))
 
     def set_game(self, game: str | None) -> None:
-        self.game_chip.setText(f"{game}  ▾" if game else "—  ▾")
+        """The chip names the game, or says "Jogo" when none is known yet (never empty)."""
+        self._game = game or None
+        self.game_chip.setText(game or ui(self.lang, 'chat_game_none'))
+        set_chevron(self.game_chip, "down", 9)
 
     def _remember_toggled(self, on: bool) -> None:
         self.edit.setPlaceholderText(ui(self.lang, "chat_remember_placeholder" if on else "chat_placeholder"))
@@ -1088,13 +1664,265 @@ class ChatInput(Panel):
         self.set_hair(mix)
 
 
-class SendButton(QPushButton):
-    """Grey when the box is empty, coral when there's something to send (the
-    colour eases between the two); a short press on send."""
+_DOTS: dict[str, QPixmap] = {}
+
+
+def dot_field(color: QColor, size: int, pitch: float = 3.2, dot: float = 0.9, dpr: float = 2.0) -> QPixmap:
+    """A square of tiny dots (cached per colour and size): the send button's
+    perforated face. Drawn once per state, never per frame."""
+    key = f"{color.name(QColor.NameFormat.HexArgb)}:{size}:{pitch}:{dot}:{dpr}"
+    pm = _DOTS.get(key)
+    if pm is None:
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        q = QPainter(pm)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        y = pitch / 2
+        while y < size:
+            x = pitch / 2
+            while x < size:
+                q.fillRect(QRectF(x, y, dot, dot), color)
+                x += pitch
+            y += pitch
+        q.end()
+        _DOTS[key] = pm
+    return pm
+
+
+class PlusButton(QPushButton):
+    """The quick menu's + (32 px, a CONTROL hairline circle). Open, it turns
+    45 degrees into an x (`rotate_to`)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setFixedSize(32, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("background: transparent; border: none;")
+        self.angle = 0.0
+        self._hover = 0.0
+
+    def rotate_to(self, deg: float) -> None:
+        def step(v: float) -> None:
+            self.angle = v
+            self.update()
+        motion.tween(self, self.angle, float(deg), 220, step, curve=QEasingCurve.Type.OutBack)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        motion.tween(self, self._hover, 1.0, motion.FAST, self._set_hover)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        motion.tween(self, self._hover, 0.0, motion.FAST, self._set_hover)
+        super().leaveEvent(event)
+
+    def _set_hover(self, v: float) -> None:
+        self._hover = v
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        edge = QColor(255, 255, 255, int(26 + 20 * self._hover))
+        p.setPen(QPen(edge, 1))
+        p.setBrush(mix(PANEL, CONTROL, 0.4 + 0.6 * self._hover))
+        p.drawEllipse(c, 15.5, 15.5)
+        p.translate(c)
+        p.rotate(self.angle)
+        pen = QPen(QColor(TEXT if self._hover > 0.5 or self.angle > 1 else TEXT_2), 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(0, -6), QPointF(0, 6))
+        p.drawLine(QPointF(-6, 0), QPointF(6, 0))
+        p.end()
+
+
+# (icon, ui key, what it does) - a closed list (principle 1): each pill fills or sends a
+# fixed text or opens a fixed flow; the model is never asked which one was meant.
+QUICK_ACTIONS = (("camera", "quick_screen"), ("cube", "quick_build"), ("note", "quick_note"),
+                 ("chart", "quick_report"))
+PILL_H, PILL_STEP = 34, 42
+
+
+class QuickPill(QPushButton):
+    """One shortcut above the input: height 34, a pill, #16181E at 92 %, a
+    hairline, a 16 px line icon and 13 px text."""
+
+    def __init__(self, icon: str, key: str) -> None:
+        super().__init__()
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        self.icon_kind, self.key = icon, key
+        self.setFixedHeight(PILL_H)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("background: transparent; border: none;")
+        self.effect = QGraphicsOpacityEffect(self)
+        self.effect.setOpacity(0.0)
+        self.setGraphicsEffect(self.effect)
+        self.opacity = 0.0
+        self._hover = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_text(self, text: str) -> None:
+        self.setText(text)
+        f = QFont(BODY_FAMILY)
+        f.setPixelSize(13)
+        self.setFixedWidth(QFontMetrics(f).horizontalAdvance(text) + 14 + 16 + 8 + 16)
+
+    def fade_to(self, to: float, ms: int) -> None:
+        def step(v: float) -> None:
+            self.opacity = v
+            self.effect.setOpacity(v)
+        motion.tween(self, self.opacity, to, ms, step, on_done=(self.hide if to <= 0 else None))
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        fill = QColor("#1F232B" if self._hover else PANEL)
+        fill.setAlphaF(0.92)
+        p.setPen(QPen(HAIR_HOVER if self._hover else HAIR, 1))
+        p.setBrush(fill)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.drawPixmap(14, (self.height() - 16) // 2, line_icon(self.icon_kind, TEXT_2, 16).pixmap(16, 16))
+        f = QFont(BODY_FAMILY)
+        f.setPixelSize(13)
+        p.setFont(f)
+        p.setPen(QColor(TEXT))
+        p.drawText(QRectF(14 + 16 + 8, 0, self.width() - 38, self.height()),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        p.end()
+
+
+class QuickMenu(QObject):
+    """The + in the input and the four shortcut pills above it (painting.md §2).
+    Open: the + turns into an x and the pills rise in a staggered spring (pill
+    i from the + to y = -(i+1)*42, OutBack 260 ms, 35*i ms apart); closing
+    goes back with no stagger, 140 ms. Esc and a click outside close it."""
+
+    picked = Signal(str)   # the pill's ui key (QUICK_ACTIONS)
+
+    def __init__(self, host: QWidget, anchor: PlusButton) -> None:
+        super().__init__(host)
+        self.host, self.anchor = host, anchor
+        self.open_ = False
+        self.available = lambda key: True   # the view says which pills apply now
+        self.pills = [QuickPill(icon, key) for icon, key in QUICK_ACTIONS]
+        for pill in self.pills:
+            pill.setParent(host)
+            pill.hide()
+            pill.clicked.connect(lambda _=False, pl=pill: self._pick(pl))
+        self.group = None
+        anchor.clicked.connect(self.toggle)
+
+    def set_language(self, lang: str) -> None:
+        for pill in self.pills:
+            pill.set_text(ui(lang, pill.key))
+
+    def visible_pills(self) -> list[QuickPill]:
+        return [pl for pl in self.pills if self.available(pl.key)]
+
+    def _base(self) -> QPoint:
+        return self.anchor.mapTo(self.host, QPoint(0, 0))
+
+    def slot(self, i: int) -> QPoint:
+        base = self._base()
+        return QPoint(base.x(), base.y() - 8 - (i + 1) * PILL_STEP + (PILL_STEP - PILL_H))
+
+    def toggle(self) -> None:
+        self.set_open(not self.open_)
+
+    def set_open(self, on: bool) -> None:
+        from PySide6.QtCore import QParallelAnimationGroup, QPropertyAnimation, QSequentialAnimationGroup
+        from PySide6.QtWidgets import QApplication
+        if on == self.open_:
+            return
+        self.open_ = on
+        if self.group is not None:
+            self.group.stop()
+        self.group = QParallelAnimationGroup(self)
+        base = self._base()
+        base = QPoint(base.x(), base.y() - 2)
+        shown = self.visible_pills() if on else [pl for pl in self.pills if pl.isVisible()]
+        for i, pill in enumerate(shown):
+            end = self.slot(i)
+            if not on:
+                end = pill.pos()
+            if on:
+                pill.move(base)
+                pill.show()
+                pill.raise_()
+            if motion.enabled():
+                seq = QSequentialAnimationGroup()
+                if on and i:
+                    seq.addPause(35 * i)
+                a = QPropertyAnimation(pill, b"pos")
+                a.setDuration(260 if on else 140)
+                a.setStartValue(base if on else end)
+                a.setEndValue(end if on else base)
+                a.setEasingCurve(QEasingCurve.Type.OutBack if on else QEasingCurve.Type.InCubic)
+                seq.addAnimation(a)
+                self.group.addAnimation(seq)
+                if on and i:
+                    QTimer.singleShot(35 * i, pill, lambda pl=pill: pl.fade_to(1.0, 200))
+                else:
+                    pill.fade_to(1.0 if on else 0.0, 200 if on else 140)
+            else:
+                pill.move(end if on else base)
+                pill.effect.setOpacity(1.0 if on else 0.0)
+                pill.opacity = 1.0 if on else 0.0
+                pill.setVisible(on)
+        for pill in self.pills:
+            if on and pill not in shown:
+                pill.hide()
+        self.group.start()
+        self.anchor.rotate_to(45 if on else 0)
+        app = QApplication.instance()
+        if app is not None:
+            (app.installEventFilter if on else app.removeEventFilter)(self)
+
+    def _pick(self, pill: QuickPill) -> None:
+        self.set_open(False)
+        self.picked.emit(pill.key)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Esc, or a click outside, closes it
+        if not self.open_:
+            return False
+        t = event.type()
+        if t == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.set_open(False)
+            return True
+        if t == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget) and obj.isWindow():
+            gp = event.globalPosition().toPoint()
+            inside = [w for w in self.visible_pills() + [self.anchor]
+                      if w.isVisible() and w.rect().contains(w.mapFromGlobal(gp))]
+            if not inside:
+                self.set_open(False)
+        return False
+
+
+class SendButton(QPushButton):
+    """The chat's send (painting.md §1, after the owner's green dotted button):
+    a 30 px circle covered in tiny recessed dots. Ready = flat coral, a lighter
+    rim, an inner top highlight and bottom shade, a soft coral glow, a dark
+    arrow; not ready = the same face in grey, no glow, a grey arrow. `_k`
+    (0 -> 1, eased) blends the two; `press()` shrinks it a little."""
+
+    R = 15.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(40, 40)  # the glow's room around the 30 px face
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._k = 0.0
         self._press = 0.0
@@ -1119,23 +1947,39 @@ class SendButton(QPushButton):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        a, b = QColor(CONTROL), QColor(ACCENT)
         k = self._k
-        fill = QColor(int(a.red() + (b.red() - a.red()) * k), int(a.green() + (b.green() - a.green()) * k),
-                      int(a.blue() + (b.blue() - a.blue()) * k))
-        s = 1.0 - 0.06 * self._press
-        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        r = QRectF(r.center().x() - r.width() * s / 2, r.center().y() - r.height() * s / 2, r.width() * s,
-                   r.height() * s)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill)
-        p.drawRoundedRect(r, 8, 8)
-        ink = QColor("#14161C") if k > 0.5 else QColor(TEXT_3)
-        pen = QPen(ink, 1.8)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        r = self.R * (1.0 - 0.06 * self._press)
+        if k > 0.01:  # soft glow
+            from PySide6.QtGui import QRadialGradient
+            g = QRadialGradient(c, r + 6)
+            g.setColorAt(0.6, QColor(255, 107, 74, int(140 * k)))
+            g.setColorAt(1.0, QColor(255, 107, 74, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(g)
+            p.drawEllipse(c, r + 6, r + 6)
+        disc = QPainterPath()
+        disc.addEllipse(c, r, r)
+        p.fillPath(disc, mix(CONTROL, ACCENT, k))  # flat face, no gradient
+        p.save()
+        p.setClipPath(disc)
+        dot = mix("#1C1F26", "#6E1908", k)
+        dot.setAlphaF(0.55)
+        side = int(2 * self.R) + 2
+        p.drawPixmap(QPointF(c.x() - side / 2, c.y() - side / 2), dot_field(dot, side))
+        shade = QLinearGradient(0, c.y() - r, 0, c.y() + r)  # recessed: top highlight, bottom shade
+        shade.setColorAt(0, QColor(255, 220, 200, int(70 * k)))
+        shade.setColorAt(0.5, QColor(0, 0, 0, 0))
+        shade.setColorAt(1, QColor(120, 30, 10, int(90 * k)))
+        p.fillPath(disc, shade)
+        p.restore()
+        p.setPen(QPen(QColor(255, 150, 120, int(90 * k)), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c, r - 0.5, r - 0.5)
+        pen = QPen(mix(TEXT_3, "#14161C", k), 2.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
-        c = r.center()
         p.drawLine(QPointF(c.x(), c.y() + 6), QPointF(c.x(), c.y() - 6))
         p.drawLine(QPointF(c.x() - 5, c.y() - 1), QPointF(c.x(), c.y() - 6))
         p.drawLine(QPointF(c.x() + 5, c.y() - 1), QPointF(c.x(), c.y() - 6))
@@ -1413,6 +2257,266 @@ class LinksView(QWidget):
         return self.host.findChildren(LinkRow)
 
 
+# ---------------------------------------------------------------------- History
+class HistoryRow(QPushButton):
+    """One past session: its title, then the game, the time and how many messages."""
+
+    def __init__(self, session: dict, lang: str) -> None:
+        super().__init__()
+        self.session_id = str(session.get("id") or "")
+        self.setObjectName("historyrow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(56)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(SHADOW_PAD + 10, 8, 10, 8)
+        col.setSpacing(2)
+        title = str(session.get("title") or "") or ui(lang, "history_untitled")
+        self.title = _label(html.escape(title), size=14, weight=600)
+        self.title.setTextFormat(Qt.TextFormat.RichText)
+        col.addWidget(self.title)
+        n = int(session.get("count") or 0)
+        count = ui(lang, "history_turn") if n == 1 else ui(lang, "history_turns", n=n)
+        when = datetime.fromtimestamp(float(session.get("started") or 0)).strftime("%H:%M")
+        meta = " · ".join(x for x in (str(session.get("game") or ""), when, count) if x)
+        self.meta = _label(meta, size=12, color=TEXT_3)
+        col.addWidget(self.meta)
+        for lab in (self.title, self.meta):
+            lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+
+class HistoryView(QWidget):
+    """The History tab: past sessions, newest first, grouped by day; a click
+    opens one, read-only (Ombri's server does not remember it, so nothing
+    there pretends to carry on). `fetch_list`, `fetch_session`, `clear`,
+    `set_keep` and `keep` are set by ui_process (client/chat_history.py);
+    this view writes nothing itself."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lang = "pt"
+        self.fetch_list = lambda: []
+        self.fetch_session = lambda sid: None
+        self.clear = lambda: 0
+        self.set_keep = lambda on: None
+        self.keep = lambda: True
+        self.open_id = ""
+        self._sure = False
+        col = QVBoxLayout(self)
+        col.setContentsMargins(14, 6, 14, 6)
+        col.setSpacing(8)
+        self.pages = QStackedWidget()
+        col.addWidget(self.pages, 1)
+
+        # the list
+        listing = QWidget()
+        lc = QVBoxLayout(listing)
+        lc.setContentsMargins(0, 0, 0, 0)
+        lc.setSpacing(8)
+        self.status = _label("", size=13, color=TEXT_2)
+        self.status.setWordWrap(True)
+        lc.addWidget(self.status)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.host = QWidget()
+        self.list = QVBoxLayout(self.host)
+        self.list.setContentsMargins(0, 0, 4, 12)
+        self.list.setSpacing(2)
+        self.list.addStretch(1)
+        self.scroll.setWidget(self.host)
+        lc.addWidget(self.scroll, 1)
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        self.local = _label("", size=12, color=TEXT_3)
+        foot.addWidget(self.local)
+        foot.addStretch(1)
+        self.keep_btn = QPushButton()
+        self.keep_btn.setObjectName("textlink")
+        self.keep_btn.setCheckable(True)
+        self.keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.keep_btn.clicked.connect(self._keep_clicked)
+        foot.addWidget(self.keep_btn)
+        self.clear_btn = QPushButton()
+        self.clear_btn.setObjectName("textlink")
+        self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.clicked.connect(self._clear_clicked)
+        foot.addWidget(self.clear_btn)
+        lc.addLayout(foot)
+        self.pages.addWidget(listing)
+
+        # one session, read-only
+        one = QWidget()
+        oc = QVBoxLayout(one)
+        oc.setContentsMargins(0, 0, 0, 0)
+        oc.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.back_btn = QPushButton()
+        self.back_btn.setObjectName("textlink")
+        self.back_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_btn.clicked.connect(self.show_list)
+        head.addWidget(self.back_btn)
+        head.addStretch(1)
+        oc.addLayout(head)
+        self.s_title = _label("", size=16, weight=600)
+        self.s_title.setWordWrap(True)
+        oc.addWidget(self.s_title)
+        self.s_meta = _label("", size=12, color=TEXT_3)
+        oc.addWidget(self.s_meta)
+        self.s_scroll = QScrollArea()
+        self.s_scroll.setWidgetResizable(True)
+        self.s_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.s_host = QWidget()
+        self.s_list = QVBoxLayout(self.s_host)
+        self.s_list.setContentsMargins(SHADOW_PAD, 8, SHADOW_PAD, 12)
+        self.s_list.setSpacing(TURN_GAP)
+        self.s_list.addStretch(1)
+        self.s_scroll.setWidget(self.s_host)
+        oc.addWidget(self.s_scroll, 1)
+        self.s_note = _label("", size=12, color=TEXT_3)
+        self.s_note.setWordWrap(True)
+        oc.addWidget(self.s_note)
+        self.pages.addWidget(one)
+
+    def set_language(self, lang: str) -> None:
+        self.lang = lang
+        self.back_btn.setText(ui(lang, "history_back"))
+        set_chevron(self.back_btn, "left", 9)
+        self.s_note.setText(ui(lang, "history_readonly"))
+        self._foot()
+        if self.pages.currentIndex() == 0:
+            self.render()
+
+    def _foot(self) -> None:
+        on = bool(self.keep())
+        self.keep_btn.setChecked(on)
+        self.keep_btn.setText(("✓ " if on else "") + ui(self.lang, "history_keep"))
+        self.local.setText(ui(self.lang, "history_local"))
+        self.clear_btn.setText(ui(self.lang, "history_clear_sure" if self._sure else "history_clear"))
+
+    def _keep_clicked(self) -> None:
+        self.set_keep(self.keep_btn.isChecked())
+        self._foot()
+        self.render()
+
+    def _clear_clicked(self) -> None:
+        """Two clicks: the first asks, the second (within 4 s) deletes."""
+        if not self._sure:
+            self._sure = True
+            self._foot()
+            QTimer.singleShot(4000, self, self._unsure)
+            return
+        self._sure = False
+        self.clear()
+        self._foot()
+        self.render()
+        self.status.setText(ui(self.lang, "history_cleared"))
+        self.status.show()
+
+    def _unsure(self) -> None:
+        if self._sure:
+            self._sure = False
+            self._foot()
+
+    def show_list(self) -> None:
+        self.open_id = ""
+        self.pages.setCurrentIndex(0)
+        self.render()
+
+    def render(self) -> None:
+        while self.list.count() > 1:
+            w = self.list.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        sessions = list(self.fetch_list() or [])
+        if not sessions:
+            self.status.setText(ui(self.lang, "history_empty" if self.keep() else "history_off"))
+        elif not self.keep():
+            self.status.setText(ui(self.lang, "history_off"))
+        else:
+            self.status.setText("")
+        self.status.setVisible(bool(self.status.text()))
+        last_day = None
+        for n, sess in enumerate(sessions):
+            day = _day_label(self.lang, float(sess.get("started") or 0))
+            if day != last_day:
+                caps = _label(day.upper(), name="caps")
+                caps.setContentsMargins(SHADOW_PAD + 2, 10 if last_day else 2, 0, 2)
+                self.list.insertWidget(self.list.count() - 1, caps)
+                last_day = day
+            row = HistoryRow(sess, self.lang)
+            row.clicked.connect(lambda _=False, sid=row.session_id: self.open_session(sid))
+            self.list.insertWidget(self.list.count() - 1, row)
+            if n < 12:
+                motion.fade_in(row, delay=n * motion.STAGGER // 2)
+
+    def rows(self) -> list[HistoryRow]:
+        return self.host.findChildren(HistoryRow)
+
+    def open_session(self, session_id: str) -> bool:
+        data = self.fetch_session(session_id)
+        if not data:
+            self.render()
+            return False
+        self.open_id = session_id
+        while self.s_list.count() > 1:
+            w = self.s_list.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        turns = [t for t in data.get("turns") or [] if isinstance(t, dict)]
+        title = str(data.get("title") or "") or ui(self.lang, "history_untitled")
+        self.s_title.setText(title)
+        started = float(data.get("started") or 0)
+        self.s_meta.setText(" · ".join(x for x in (str(data.get("game") or ""), _day_label(self.lang, started),
+                                                     datetime.fromtimestamp(started).strftime("%H:%M")) if x))
+        for t in turns:
+            self.s_list.insertWidget(self.s_list.count() - 1, archived_turn(t, self.lang))
+        self.pages.setCurrentIndex(1)
+        motion.fade_in(self.pages.currentWidget(), ms=motion.SMALL, rise=0)
+        QTimer.singleShot(0, self, lambda: self.s_scroll.verticalScrollBar().setValue(0))
+        return True
+
+
+def archived_turn(t: dict, lang: str) -> "ChatTurn":
+    """A saved turn, drawn as the chat drew it, with nothing that acts: no
+    editar, no outra resposta, no 👍/👎, no skin buttons (the offers they
+    made may be stale); link cards still open."""
+    turn = ChatTurn(str(t.get("q") or ""), str(t.get("game") or "") or None, lang)
+    turn.local = True
+    turn.archived = True
+    when = datetime.fromtimestamp(float(t.get("ts") or 0)).strftime("%H:%M")
+    turn.q_time.setText(when)
+    turn.edit_btn.hide()
+    for b in (turn.retry_btn, turn.up_btn, turn.down_btn):
+        b.hide()
+    if t.get("a"):
+        turn.answer_text = str(t["a"])
+        turn._piece_start = len(turn.answer_text)
+        turn.answer.show()
+        turn._render_answer()
+    turn.finish("answered" if t.get("a") else "cancelled")
+    turn.time_label.setText(when)
+    for b in (turn.retry_btn, turn.up_btn, turn.down_btn):
+        b.hide()
+    cards = [c for c in (clean_card(c) for c in t.get("cards") or []) if c]
+    if cards:
+        turn.set_cards(cards)
+    skin = t.get("skin")
+    if isinstance(skin, dict) and skin.get("preview"):
+        pm = QPixmap()
+        try:
+            pm.loadFromData(base64.b64decode(skin["preview"]), "PNG")
+        except (ValueError, TypeError):
+            pm = QPixmap()
+        if not pm.isNull():
+            turn.set_skin(str(skin.get("name") or "skin"), pm)
+            for b in turn.skin_row.findChildren(QPushButton):
+                b.hide()
+    return turn
+
+
 # ---------------------------------------------------------------------- the chat
 class _RoomForStrip(QObject):
     """Gives the conversation its bottom margin back when the hint strip hides
@@ -1433,13 +2537,25 @@ class ChatView(QWidget):
     input box, and the Links tab. ui_process / main_window feed it."""
 
     send_requested = Signal(str, bool)     # text, remember -> main.py "chat_send"
+    video_to_pane = Signal(str, str)       # a video card's "No painel": (url, title) -> the in-game pane
+    screen_send_requested = Signal(str)    # quick action 1: the text, with the screen -> main.py
     mic_requested = Signal()               # the mic button -> main.py "chat_mic" (F8)
     game_requested = Signal()              # the game chip -> the game picker
     close_requested = Signal()
     confirm_answered = Signal(bool)        # a typed note's "Sim, guardar" / "Não"
+    mods_answered = Signal(str)            # a Minecraft install card: "mods_install:<i>" / "mods_cancel"
+    skin_save_requested = Signal()         # a skin card's "Salvar skin"
+    skin_add_requested = Signal()          # its "Colocar" (into the launcher's library)
+    skin_skip_requested = Signal()         # its "Agora não"
+    answer_rated = Signal(str, int)        # a turn's 👍 / 👎: (turn id, rating)
+    turn_recorded = Signal(dict)           # a finished turn for the History (ui_process keeps it on this PC)
 
     def __init__(self) -> None:
         super().__init__()
+        from client.video_player import VIDEO_IN_PANE
+
+        # the video cards' "No painel" - only with the in-game player switched on
+        ChatCard.pane_handler = self.video_to_pane.emit if VIDEO_IN_PANE else None
         self.setObjectName("chatroot")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.lang = "pt"
@@ -1449,6 +2565,12 @@ class ChatView(QWidget):
         self._follow = True
         self._links_count = 0
         self.coach = hints_mod.Hints()  # the window swaps in its shared one
+        # The play report (painting.md §3): drawn here from play_history's local log.
+        # Replaceable, so a harness feeds a scratch log and sees what would be written.
+        from client import play_history
+        self.report_available = play_history.enabled
+        self.report_fetch = lambda days: play_history.period_report(days)
+        self.report_hide = play_history.hide_game
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
@@ -1467,7 +2589,7 @@ class ChatView(QWidget):
         # Conversa
         talk = QWidget()
         t = QVBoxLayout(talk)
-        t.setContentsMargins(8, 0, 8, 8)
+        t.setContentsMargins(SIDE - SHADOW_PAD, 0, SIDE - SHADOW_PAD, 8)
         t.setSpacing(4)
         self.body = QStackedWidget()
         self.empty = EmptyState()
@@ -1479,9 +2601,9 @@ class ChatView(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.host = _ListHost()
         self.list = QVBoxLayout(self.host)
-        self._list_margins = (4, 8, 6, 12)
+        self._list_margins = (SHADOW_PAD, 8, SHADOW_PAD, 12)
         self.list.setContentsMargins(*self._list_margins)
-        self.list.setSpacing(8)
+        self.list.setSpacing(TURN_GAP)
         self.list.addStretch(1)
         self.scroll.setWidget(self.host)
         bar = self.scroll.verticalScrollBar()
@@ -1506,10 +2628,16 @@ class ChatView(QWidget):
         self.empty.fill_requested.connect(self.input.fill)
         t.addWidget(self.input)
         self.pages.addWidget(talk)
+        self.quick = QuickMenu(self, self.input.plus)
+        self.quick.available = self._quick_available
+        self.quick.picked.connect(self._quick_picked)
 
         # Links
         self.links = LinksView()
         self.pages.addWidget(self.links)
+        # Histórico (owner, 2026-12-03)
+        self.history = HistoryView()
+        self.pages.addWidget(self.history)
         self.set_language("pt", self.keys)
 
     # ---------------------------------------------------------------- texts
@@ -1517,8 +2645,10 @@ class ChatView(QWidget):
         self.lang = lang
         self.keys = dict(keys)
         self.input.set_language(lang, self.keys)
+        self.quick.set_language(lang)
         self.build_card.set_language(lang, self.keys)
         self.links.set_language(lang)
+        self.history.set_language(lang)
         self.empty.set_texts(lang, self.game)
         self.new_pill.setText(f"{ui(lang, 'chat_new_answer')}  ↓")
         self.new_pill.adjustSize()
@@ -1528,7 +2658,8 @@ class ChatView(QWidget):
         links = ui(self.lang, "chat_tab_links")
         if self._links_count:
             links = f"{links}  {self._links_count}"
-        self.tabs.set_texts(ui(self.lang, "chat_tab_talk"), links, ui(self.lang, "chat_close"))
+        self.tabs.set_texts(ui(self.lang, "chat_tab_talk"), links, ui(self.lang, "chat_close"),
+                            ui(self.lang, "chat_tab_history"))
 
     def set_game(self, game: str | None) -> None:
         self.game = game
@@ -1547,6 +2678,8 @@ class ChatView(QWidget):
 
     # ---------------------------------------------------------------- tabs
     def _tab_changed(self, index: int) -> None:
+        if index == 2 and self.pages.currentIndex() != 2:
+            self.history.show_list()  # fresh each time it opens
         self.pages.setCurrentIndex(index)
         motion.fade_in(self.pages.currentWidget(), ms=motion.SMALL, rise=0)
 
@@ -1579,8 +2712,16 @@ class ChatView(QWidget):
             motion.fade_in(self.scroll, rise=0)
 
     def _add_turn(self, question: str, game: str | None, typed: bool) -> ChatTurn:
+        self.quick.set_open(False)
         turn = ChatTurn(question, game, self.lang, typed=typed)
         turn.confirm.connect(self.confirm_answered.emit)
+        turn.mods_answered.connect(self.mods_answered.emit)
+        turn.skin_save_requested.connect(self.skin_save_requested.emit)
+        turn.skin_add_requested.connect(self.skin_add_requested.emit)
+        turn.skin_skip_requested.connect(self.skin_skip_requested.emit)
+        turn.rated.connect(self.answer_rated.emit)
+        turn.retry_requested.connect(self._retry)
+        turn.edit_requested.connect(self.input.fill)
         self.turns.append(turn)
         self.list.addWidget(turn)
         while len(self.turns) > MAX_TURNS:
@@ -1590,7 +2731,7 @@ class ChatView(QWidget):
             old.deleteLater()
         self._show_list()
         motion.fade_in(turn)
-        self.host.target = turn.answer_card
+        self.host.target = None  # the answer has no box now; the glow goes to its newest card
         self._follow = True
         QTimer.singleShot(0, self._scroll_to_bottom)
         return turn
@@ -1602,14 +2743,71 @@ class ChatView(QWidget):
             return self.turns[-1]
         return None
 
-    def _send(self, text: str, remember: bool) -> None:
+    def _send(self, text: str, remember: bool, screen: bool = False) -> None:
+        if not remember and not screen and asks_for_report(text):
+            self.show_report(text)  # drawn here from the local log; nothing goes to the server
+            return
         turn = self._add_turn(text, self.game, typed=True)
         turn.set_stage("pensando")
+        if screen:
+            self.screen_send_requested.emit(text)
+            return
         self.send_requested.emit(text, remember)
         if not remember:  # a typed question goes without the screen (the key and the mic send it); a note needs none
             self._teach("typed_no_screen")
 
-    def add_question(self, text: str, game: str | None = None) -> ChatTurn | None:
+    def _retry(self, question: str) -> None:
+        """"Outra resposta": the same question asked again, as a typed one."""
+        if question and not self._mid_turn():
+            self._send(question, False)
+
+    # ---------------------------------------------------------------- the quick menu (painting.md §2)
+    def _quick_available(self, key: str) -> bool:
+        if key == "quick_build":
+            from client.gui.pixel_sky import is_minecraft
+            return is_minecraft(self.game)
+        if key == "quick_report":
+            try:
+                return bool(self.report_available())
+            except Exception:  # noqa: BLE001 - unreadable settings: no pill
+                return False
+        return True
+
+    def _quick_picked(self, key: str) -> None:
+        if key == "quick_screen":
+            self._send(ui(self.lang, "quick_screen"), False, screen=True)
+        elif key == "quick_build":
+            self.input.fill(ui(self.lang, "quick_build_fill"))
+        elif key == "quick_note":
+            self.input.remember_chip.setChecked(True)
+            self.input.edit.setFocus()
+        elif key == "quick_report":
+            self.show_report(ui(self.lang, "quick_report"))
+
+    # ---------------------------------------------------------------- the play report (painting.md §3)
+    def show_report(self, question: str) -> ChatTurn:
+        """A local turn: the question, then the report card drawn from this
+        PC's log - or, with the play history off, the honest line saying so
+        and where to turn it on. Nothing is sent to main.py or the server."""
+        from client.gui.play_report import PlayReport
+        turn = self._add_turn(question, self.game, typed=True)
+        turn.local = True
+        try:
+            on = bool(self.report_available())
+        except Exception:  # noqa: BLE001
+            on = False
+        if on:
+            turn.append_answer(ui(self.lang, "report_intro"))
+            card = PlayReport(self.lang, self.report_fetch, self.report_hide)
+            turn.set_extra(card)
+            turn.append_note(ui(self.lang, "report_note"))
+        else:
+            turn.append_answer(ui(self.lang, "report_off"))
+        turn.finish("")
+        self._after_growth()
+        return turn
+
+    def add_question(self, text: str, game: str | None = None, turn_id: str = "") -> ChatTurn | None:
         """The turn's question from the server (turn_meta). It fills a pending
         row (F8 in progress, or the typed echo) instead of adding a second one."""
         text = " ".join(str(text or "").split())
@@ -1619,8 +2817,11 @@ class ChatView(QWidget):
         if pending is not None and (not pending.question_text or pending.question_text == text):
             pending.set_question(text)
             pending.set_stage("pensando")
+            pending.turn_id = turn_id or pending.turn_id
             return pending
         turn = self._add_turn(text, game or None, typed=False)
+        if turn is not None:
+            turn.turn_id = turn_id
         return turn
 
     def set_state(self, state: str) -> None:
@@ -1648,7 +2849,13 @@ class ChatView(QWidget):
         return bool(self.turns) and not self.turns[-1].finished and bool(self.turns[-1].answer_text)
 
     def set_stage(self, stage: str) -> None:
-        """Extra stages the client knows (the screenshot was taken: "screen")."""
+        """Extra stages the client knows (the screenshot was taken: "screen"),
+        and the server's work kinds ("skin_draw"), after the first words."""
+        if stage in WORK_KINDS:
+            if self.turns and not self.turns[-1].finished:
+                self.turns[-1].set_work(stage)
+                self._after_growth()
+            return
         pending = self._pending()
         if pending is not None:
             pending.set_stage(stage)
@@ -1671,10 +2878,59 @@ class ChatView(QWidget):
             last.show_note_result(outcome == "note_saved")
         if not last.finished:
             last.finish("note" if note and last.note_row.layout() is not None else outcome)
+            self._record(last)
         if outcome == "note_saved":
             self._teach("note_recall")
         elif outcome == "answered" and last.answer_text:  # spoken (a typed turn ends answered_no_audio)
             self._teach("chat_repeat")
+
+    def _record(self, turn: "ChatTurn") -> None:
+        """A finished turn for the History (not the play report, drawn on this PC)."""
+        if turn.local:
+            return
+        rec = {"q": turn.question_text, "a": turn.answer_text, "ts": time.time(),
+               "game": turn.game or self.game or "", "cards": list(turn.cards)}
+        if getattr(turn, "skin_record", None):
+            rec["skin"] = turn.skin_record
+        turn.recorded = True
+        self.turn_recorded.emit(rec)
+
+    def ask_mods(self, op: str, items: list[dict]) -> None:
+        """A Minecraft install plan (or 2-3 choices) under the newest answer."""
+        turn = self._current()
+        turn.set_mods(op, [i for i in items if isinstance(i, dict)])
+        self._after_growth()
+
+    def mods_state(self, state: str, text: str = "") -> None:
+        """The newest install card's next state (the turn that showed it may
+        no longer be the newest one: the player asked something meanwhile)."""
+        for turn in reversed(self.turns):
+            if turn.mods_row.isVisible() or turn.mods_row.layout() is not None:
+                turn.set_mods_state(state, text)
+                self._after_growth()
+                return
+
+    def show_skin(self, name: str, preview_b64: str) -> None:
+        """A skin Ombri drew, under the newest answer (each change is a new card)."""
+        pm = QPixmap()
+        try:
+            pm.loadFromData(base64.b64decode(preview_b64 or ""), "PNG")
+        except (ValueError, TypeError):
+            pass
+        turn = self._current()
+        turn.set_skin(name, pm)
+        turn.skin_record = {"name": name, "preview": preview_b64}
+        if getattr(turn, "recorded", False):  # the skin came after the turn was kept: its own entry
+            self.turn_recorded.emit({"q": "", "a": "", "ts": time.time(), "game": turn.game or self.game or "",
+                                     "skin": turn.skin_record})
+        self._after_growth()
+
+    def skin_state(self, state: str, text: str, path: str = "", buttons: list[str] | None = None) -> None:
+        for turn in reversed(self.turns):
+            if turn.skin_row.layout() is not None:
+                turn.set_skin_state(state, text, path, buttons)
+                self._after_growth()
+                return
 
     def ask_confirm(self, note: str) -> None:
         turn = self._current()
@@ -1687,7 +2943,7 @@ class ChatView(QWidget):
         self.list.removeWidget(turn)
         turn.setParent(None)
         turn.deleteLater()
-        self.host.target = self.turns[-1].answer_card if self.turns else None
+        self._glow_on_newest_card()
         if not self.turns:
             self.body.setCurrentWidget(self.empty)
 
@@ -1708,6 +2964,7 @@ class ChatView(QWidget):
         if not clean:
             return
         self._current().set_cards(clean)
+        self._glow_on_newest_card()
         self._after_growth()
         self._teach("chat_links")
 
@@ -1747,6 +3004,7 @@ class ChatView(QWidget):
         view of the conversation, never a second one. Returns the card."""
         card = visual_card(item)
         self._current().add_card(card, image)
+        self._glow_on_newest_card()
         self._after_growth()
         return card
 
@@ -1763,6 +3021,12 @@ class ChatView(QWidget):
             strip = turn.recipe_widget() if turn.recipe is not None else None
             if strip is not None:
                 strip.refresh_icons()
+
+    def _glow_on_newest_card(self) -> None:
+        """The panel lift and glow stay (rule zero): with no answer box, the slow
+        magenta glow sits behind the newest answer's newest card."""
+        cards = self.turns[-1].card_widgets() if self.turns else []
+        self.host.target = cards[-1] if cards else None
 
     def _after_growth(self) -> None:
         if self._follow:

@@ -3,7 +3,7 @@
   "filler_2": "One sec...",
   "filler_3": "Checking...",
   "filler_4": "Hmm, let me look...",
-  "cap_reached": "The test's daily call limit has been reached. It resets by itself tomorrow; until then I can't answer.",
+  "cap_reached": "You're out of uses for today. They come back by themselves tomorrow; until then I can't answer.",
   "game_ask": "I couldn't detect your game automatically. Which game are you playing?",
   "game_reask": "I didn't recognize that. Which game are you playing?",
   "game_unresolved": "I couldn't identify the game by voice. Press F8 or F6 to try again.",
@@ -17,5 +17,12 @@
   "closing_ack": "Sure thing! Just call me if you need anything.",
   "game_none": "Got it, no game then. I won't ask again.",
   "ack": "Yes?",
-  "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show the panel over it. In windowed or borderless fullscreen it shows up."
+  "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show the panel over it. In windowed or borderless fullscreen it shows up.",
+  "task_install_done": "Done: the install is finished. The details are in the chat.",
+  "task_install_failed": "The install didn't work. I left the reason in the chat.",
+  "task_fabric_added": "Done: the Fabric profile is in your launcher now. Just start the game with it.",
+  "task_skin_added": "Done: the skin is in your launcher now.",
+  "task_launcher_failed": "I couldn't add it to your launcher. I left the reason in the chat.",
+  "task_install_already": "It was already installed, so I didn't change anything. The details are in the chat.",
+  "task_reinstall_done": "Done: I reinstalled it with a fresh copy. The details are in the chat."
 }

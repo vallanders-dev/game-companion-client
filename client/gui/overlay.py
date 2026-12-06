@@ -417,7 +417,7 @@ class OverlayWindow(QWidget):
         self._ausente_timer.setSingleShot(True)
         self._ausente_timer.timeout.connect(self._enter_ausente)
 
-        self._hotkey_manager = AsyncKeyPoller(CLICK_THROUGH_HOTKEY)
+        self._hotkey_manager = AsyncKeyPoller(CLICK_THROUGH_HOTKEY, taps=False)
         self._hotkey_poll = QTimer(self)
         self._hotkey_poll.timeout.connect(self._poll_click_through_hotkey)
         self._hotkey_poll.start(HOTKEY_POLL_MS)

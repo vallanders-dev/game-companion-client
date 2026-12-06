@@ -65,6 +65,7 @@ What is here
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import math
 import sys
 import time
@@ -72,8 +73,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QStackedWidget, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QWidget
 
+from client import video_player
 from client.gui import chat_view, hints as hints_mod, indicator, motion, pane_store
 from client.gui import overlay as ov
 from client.gui.build_pane import (ASSETS, CELL_MAX, FADE_MS, FRAME_MS, GLASS, LayerGrid,
@@ -82,6 +84,7 @@ from client.gui.build_pane import (ASSETS, CELL_MAX, FADE_MS, FRAME_MS, GLASS, L
                                    reduced_motion)
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
 from client.gui.orb import draw_sphere, state_color
+from client.gui.shadow import HEAD_CY, HEAD_RX, HEAD_RY
 from client.gui.ui_texts import ui
 from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
@@ -113,6 +116,16 @@ OPEN_MS = 180
 CLOSE_MS = 120
 OPEN_FROM = 0.94   # the scale an open starts at
 CLOSE_TO = 0.96    # the scale a close ends at
+# A YouTube video (client/video_player.py; owner 2026-12-03): a 16:9 screen with our controls
+# under it - nothing of ours on the player (YouTube's terms), and at least 200 px tall.
+VIDEO_MIN_W = 400
+VIDEO_MIN_W_PORTRAIT = 280   # a Short (9:16): narrow, but the controls row still fits
+VIDEO_PORTRAIT_MAX_H = 0.72  # a portrait pane is at most this share of the screen's height
+VIDEO_CONTROLS_H = 34
+VIDEO_WARM_MS = 4000  # after the app starts: Edge starts hidden (video_player.warm)
+VIDEO_POLL_MS = 250
+SEEK_STEP = 10    # the -10 s / +10 s buttons
+BUSY_STATES = ("ouvindo", "pensando", "pesquisando", "falando")  # the video waits while Ombri works
 
 
 def pane_motion(phase: str, ms: float, reduced: bool = False) -> tuple[float, float]:
@@ -209,9 +222,9 @@ def _elide(label: QLabel, text: str) -> None:
 # The small live orb in the pane's corner
 # --------------------------------------------------------------------------- #
 class CalmOrb(QWidget):
-    """The in-game look of the orb (client/gui/shadow.py `calm`: a dark disc
-    with the neon rim; the sphere when that is the picked look), small, in
-    the pane's header. Its timer runs only while Ombri listens, thinks or
+    """Ombri in the pane's header: the shadow mascot itself (owner, 2026-12-03:
+    the mascot, not the gradient disc); the eyes' calm disc or the sphere when
+    that is the picked look. Small, in the pane's header. Its timer runs only while Ombri listens, thinks or
     speaks - at rest nothing moves (owner, 2026-11-05)."""
 
     def __init__(self, box: int = ORB_SLOT) -> None:
@@ -246,7 +259,10 @@ class CalmOrb(QWidget):
     def shape(self) -> tuple[QPointF, float, float]:
         """(centre, rx, ry) of the body inside this widget, where a morph ends."""
         c = QPointF(self.width() / 2, self.height() / 2)
-        r = 0.36 * self.width() * 0.92  # draw_shadow(calm=True): a disc of 0.36 * box; the sphere is drawn alike
+        if indicator.STYLE == "shadow":  # the head: draw_shadow() puts it at HEAD_CY * s, s = box * 0.9
+            s = self.width() * 0.9
+            return QPointF(c.x(), c.y() + HEAD_CY * s), HEAD_RX * s, HEAD_RY * s
+        r = 0.36 * self.width() * 0.92  # the eyes' calm disc; the sphere is drawn alike
         return c, r, r
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -255,8 +271,11 @@ class CalmOrb(QWidget):
         c = QPointF(self.width() / 2, self.height() / 2)
         box = self.width() * 0.92
         t = time.monotonic() - self._t0
-        if indicator.custom():
-            indicator.draw(p, c, box, self.state, t, level=0.5 + 0.5 * math.sin(2 * math.pi * t / 0.55), calm=True)
+        level = 0.5 + 0.5 * math.sin(2 * math.pi * t / 0.55)
+        if indicator.STYLE == "shadow":  # the mascot itself, not the gradient disc (owner, 2026-12-03)
+            indicator.draw(p, c, float(self.width()), self.state, t, level=level)
+        elif indicator.custom():
+            indicator.draw(p, c, box, self.state, t, level=level, calm=True)
         else:
             draw_sphere(p, c, box * 0.36, state_color(self.state), glow=0.8)
         p.end()
@@ -421,6 +440,9 @@ class _PinButton(PaneButton):
             p.setBrush(QColor(ACCENT))
             p.drawEllipse(QPointF(self.width() - 5.5, 5.5), 3.0, 3.0)
             p.end()
+
+
+FIT_TOP = 34  # a "fit" picture starts below the floating header (title, buttons)
 
 
 def paint_fitted(p: QPainter, image: QImage, box: QRect, cache: list, radius: int = 10) -> None:
@@ -604,9 +626,11 @@ class _ImageView(QWidget):
         self._credit_text = ""
         self.grip: QRect | None = None
         self.grip_left = False
+        self.fit = False  # the item's "fit": the whole picture, letterboxed, never cropped
 
     def set_item(self, item: dict, image: QImage, lang: str) -> None:
         self.image = image
+        self.fit = bool(item.get("fit"))
         self._cache = [None, QSize()]
         self.url = item.get("source_url") or ""
         parts = [item.get("site") or ""]
@@ -660,11 +684,182 @@ class _ImageView(QWidget):
         if self.image.isNull():
             return
         p = QPainter(self)
-        paint_cover(p, self.image, self.picture_rect(), self._cache, RADIUS)
+        if self.fit:
+            # the header floats over the top edge: keep the picture below it, whole, at any pane size
+            box = self.picture_rect().adjusted(PAD, FIT_TOP, -PAD, -PAD)
+            if box.width() > 8 and box.height() > 8:
+                paint_fitted(p, self.image, box, self._cache)
+        else:
+            paint_cover(p, self.image, self.picture_rect(), self._cache, RADIUS)
         if self.credit.text():
             paint_plate(p, self._plate_rect())
         if self.grip is not None:
             paint_grip(p, self.grip, self.grip_left, on_picture=True)
+        p.end()
+
+
+def fmt_time(seconds: float) -> str:
+    s = max(0, int(seconds))
+    h, rest = divmod(s, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def video_pane_height(width: int, ratio: float = 16 / 9) -> int:
+    """The pane's height for a video at `width`: header, the screen at the video's
+    `ratio` (width / height: 16:9, or 9:16 for a Short), the controls."""
+    return 2 * PAD + HEADER_H + 4 + round((width - 2 * PAD) / max(0.2, ratio)) + 6 + VIDEO_CONTROLS_H
+
+
+def video_ratio(aspect) -> float:
+    """ "9:16" / 0.5625 / None -> width / height (16:9 when unknown or odd)."""
+    try:
+        if isinstance(aspect, str) and ":" in aspect:
+            a, b = aspect.split(":", 1)
+            r = float(a) / float(b)
+        else:
+            r = float(aspect) if aspect is not None else 16 / 9
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 16 / 9
+    return r if 0.4 <= r <= 2.5 else 16 / 9
+
+
+def video_pane_size(width: int, ratio: float, screen: QSize) -> QSize:
+    """The pane's size for a video: the width decides, the height follows the video's
+    shape. A wide video keeps the pane's usual bounds; a portrait one (a Short) is
+    narrow and tall, at most VIDEO_PORTRAIT_MAX_H of the screen's height."""
+    if ratio >= 1:
+        w = max(VIDEO_MIN_W, width)
+        size = clamp_pane_size(w, video_pane_height(w, ratio), screen)
+        return QSize(size.width(), video_pane_height(size.width(), ratio))
+    chrome = video_pane_height(2 * PAD, ratio)  # everything but the screen
+    max_h = max(chrome + 120, int(screen.height() * VIDEO_PORTRAIT_MAX_H))
+    w_max = int((max_h - chrome) * ratio) + 2 * PAD
+    w = max(VIDEO_MIN_W_PORTRAIT, min(width, w_max, screen.width() - 2 * MARGIN))
+    return QSize(w, video_pane_height(w, ratio))
+
+
+class _TextButton(QPushButton):
+    """A small dark plate with text ("-10 s"): the video's own controls."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setFixedHeight(BTN)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setStyleSheet(
+            f"QPushButton {{ background: {PLATE}; color: {TEXT}; border: 1px solid rgba(255,255,255,0.10);"
+            f" border-radius: {BTN // 2}px; padding: 0 10px; font-size: 12px; font-family: \"{BODY_FAMILY}\"; }}"
+            f"QPushButton:hover {{ background: {PLATE_HOVER}; }}")
+
+
+class _VideoView(QWidget):
+    """A YouTube video: the screen (Windows draws Edge's off-screen page on it, see
+    client/video_player.py; until it is up, or when the video cannot play
+    here, a dark plate with a line says why) and our controls under it:
+    -10 s, play / pause, +10 s, the time, "Abrir no YouTube"."""
+
+    seek = Signal(int)
+    play_toggled = Signal()
+    open_link = Signal()
+    mouse = Signal(str, float, float)  # down / up / move over the screen, as fractions of it
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.message = ""
+        self.forwarding = False  # the video is on the screen: its clicks go to YouTube's page
+        self.setMouseTracking(True)  # YouTube shows its controls when the mouse moves over it
+        self.grip_left = False  # the pane's resize corner is bottom-left (the controls start after it)
+        self.back = _TextButton("-10 s")
+        self.fwd = _TextButton("+10 s")
+        self.play = PaneButton("play", BTN)
+        self.pause = PaneButton("pause", BTN)
+        self.link = PaneButton("link", BTN)
+        self.time = _label(size=11, color=TEXT_2)
+        for w in (self.back, self.fwd, self.play, self.pause, self.link, self.time):
+            w.setParent(self)
+        self.back.clicked.connect(lambda *_: self.seek.emit(-SEEK_STEP))
+        self.fwd.clicked.connect(lambda *_: self.seek.emit(SEEK_STEP))
+        self.play.clicked.connect(lambda *_: self.play_toggled.emit())
+        self.pause.clicked.connect(lambda *_: self.play_toggled.emit())
+        self.link.clicked.connect(lambda *_: self.open_link.emit())
+        self.pause.hide()
+
+    def set_texts(self, lang: str) -> None:
+        self.back.setToolTip(ui(lang, "pane_video_back"))
+        self.fwd.setToolTip(ui(lang, "pane_video_fwd"))
+        self.play.setToolTip(ui(lang, "pane_video_play"))
+        self.pause.setToolTip(ui(lang, "pane_video_pause"))
+        self.link.setToolTip(ui(lang, "pane_video_open"))
+
+    def screen_rect(self) -> QRect:
+        return QRect(0, 0, self.width(), max(10, self.height() - VIDEO_CONTROLS_H - 6))
+
+    # Windows draws the video here (a DWM thumbnail of Edge's off-screen page): the clicks on it
+    # are passed to the page; elsewhere (and with no video showing) the pane gets them (drag, resize)
+    def _forward(self, kind: str, event) -> bool:
+        r = self.screen_rect()
+        pos = event.position()
+        if not self.forwarding or not r.contains(pos.toPoint()):
+            event.ignore()
+            return False
+        self.mouse.emit(kind, pos.x() / max(1, r.width()), pos.y() / max(1, r.height()))
+        event.accept()
+        return True
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        self._forward("down", event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
+        self._forward("up", event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        self._forward("move", event)
+
+    def set_status(self, snap: "video_player.Snapshot", message: str) -> None:
+        playing = snap.playing
+        self.play.setVisible(not playing)
+        self.pause.setVisible(playing)
+        self.time.setText(f"{fmt_time(snap.time)} / {fmt_time(snap.duration)}" if snap.duration else "")
+        if message != self.message:
+            self.message = message
+            self.update()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        y = self.height() - VIDEO_CONTROLS_H + (VIDEO_CONTROLS_H - BTN) // 2
+        x = GRIP + 6 if self.grip_left else 8  # clear of the pane's resize corner
+        for w in (self.back, self.play, self.pause, self.fwd):
+            if w is self.pause:
+                w.move(self.play.pos())
+                continue
+            w.adjustSize() if isinstance(w, _TextButton) else None
+            w.move(x, y)
+            x += (w.width() if isinstance(w, _TextButton) else BTN) + 6
+        self.time.setGeometry(x + 4, y, max(10, self.width() - x - 4 - BTN - 8), BTN)
+        self.link.move(self.width() - BTN - (8 if self.grip_left else GRIP + 6), y)
+        if event is not None:
+            super().resizeEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.screen_rect())
+        path = QPainterPath()
+        path.addRoundedRect(r, 10, 10)
+        p.fillPath(path, QColor("#000000"))
+        if self.message:
+            p.setPen(QColor(TEXT_2))
+            f = p.font()
+            f.setPointSizeF(10)
+            p.setFont(f)
+            p.drawText(r.adjusted(16, 0, -16, 0), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                       self.message)
         p.end()
 
 
@@ -681,6 +876,7 @@ class GamePane(QWidget):
     guide_close_requested = Signal()        # the X on a guide: the keeper closes it everywhere
     visual_shown = Signal(dict, object)     # (item meta, QImage): the chat mirrors it
     hidden_by_fullscreen = Signal()         # opened under exclusive fullscreen: say so (once per run)
+    video_note = Signal(str)                # a line for the chat about a video ("abri no navegador")
 
     def __init__(self, orb: ov.OverlayWindow, store_dir: Path | None = None) -> None:
         super().__init__(None)
@@ -717,7 +913,24 @@ class GamePane(QWidget):
         self.query = ""
         self.style: list[str] = []
         self.pinned: dict | None = None
+        # An "open" with `linger` (the new skin, owner 2026-12-03): the pane goes by
+        # itself after that many seconds unless the player touches it first.
+        self._linger: object | None = None
         self._mirrored: set = set()
+        # a YouTube video (client/video_player.py): what plays, the newest video card of the
+        # chat ("toca o vídeo" plays it), and why it is paused
+        # the player's worker thread reads this int; winId() is Qt's and only ever called on the GUI
+        # thread (2026-12-04: called from the worker while the pane had no native window yet, the
+        # warm start hung right after finding Edge's window)
+        self._native_hwnd = 0
+        self._sent_rect: object = "none"  # the last place() sent to the player
+        self.player = video_player.VideoPlayer(owner_hwnd=lambda: self._native_hwnd or None)
+        self.video: dict | None = None        # {id, title, url, start}
+        self.last_video: dict | None = None   # the chat's newest YouTube card: {id, title, url, start}
+        self._user_paused = False             # "pausa" / the pause button: stays paused
+        self._held = False                    # paused because Ombri is listening / speaking
+        self._busy = False
+        self._video_status = video_player.Snapshot()
 
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
@@ -780,8 +993,14 @@ class GamePane(QWidget):
         self.pages.setStyleSheet("background: transparent;")
         self.guide_view = _GuideView()
         self.image_view = _ImageView()
+        self.video_view = _VideoView()
         self.pages.addWidget(self.guide_view)
         self.pages.addWidget(self.image_view)
+        self.pages.addWidget(self.video_view)
+        self.video_view.seek.connect(lambda s: self.video_command({"op": "seek", "seconds": s}))
+        self.video_view.play_toggled.connect(self._toggle_play)
+        self.video_view.open_link.connect(self._video_in_browser)
+        self.video_view.mouse.connect(self._video_mouse)
         self.ripple = _RippleLayer(self.body)
         self.body.hide()
 
@@ -790,6 +1009,16 @@ class GamePane(QWidget):
         self._timer.timeout.connect(self._tick)
         self._topmost = QTimer(self)
         self._topmost.timeout.connect(self._reassert_topmost)
+        self._vtimer = QTimer(self)
+        self._vtimer.setInterval(VIDEO_POLL_MS)
+        self._vtimer.timeout.connect(self._video_tick)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.player.shutdown)  # Edge closes with the app
+        # Edge's start (a CPU burst, its focus grab) happens now, while Ombri starts - never in a
+        # game when the first video opens (owner's test 2026-12-04: the PC lagged)
+        if video_player.VIDEO_IN_PANE:  # switched off: Edge never starts
+            QTimer.singleShot(VIDEO_WARM_MS, self._warm_player)
         self.orb.moved.connect(self._orb_moved)
         self._texts()
         self.hide()
@@ -840,6 +1069,7 @@ class GamePane(QWidget):
             self._show_image(mirror=False)
 
     def _texts(self) -> None:
+        self.video_view.set_texts(self.lang)
         L = self.lang
         self.btn_prev.setToolTip(ui(L, "pane_prev"))
         self.btn_next.setToolTip(ui(L, "pane_next"))
@@ -858,12 +1088,38 @@ class GamePane(QWidget):
             return
         ov.reassert_topmost(self)
 
+    def _warm_player(self) -> None:
+        if not video_player.VIDEO_IN_PANE:
+            return
+        warm = getattr(self.player, "warm", None)
+        app = QApplication.instance()
+        if app is not None and app.platformName() == "offscreen":  # a harness: never a real Edge
+            return
+        if warm is not None and self.video is None:
+            warm()
+
     def set_state(self, state: str) -> None:
         self.small_orb.set_state(state)
+        busy = state in BUSY_STATES
+        if busy == self._busy:
+            return
+        self._busy = busy
+        if self.video is None:
+            return
+        if busy and self._video_status.playing:
+            # the mic must not hear the video, and Ombri must be heard: it waits
+            self._held = True
+            self.player.pause()
+        elif not busy and self._held:
+            self._held = False
+            if not self._user_paused and self.is_open and self.kind == "video":
+                self.player.play()
 
     def set_click_through(self, enabled: bool) -> None:
-        """With the orb: the whole pane lets clicks through to the game."""
+        """With the orb: the whole pane lets clicks through to the game (the
+        video's Edge window too)."""
         self._click_through = enabled
+        self.player.set_click_through(enabled)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
         ov.set_native_click_through(self, enabled)
         self.update()
@@ -891,6 +1147,16 @@ class GamePane(QWidget):
         }
         if self.guide_id:
             out["guide"] = {"id": self.guide_id, "layer": self.guide_layer}
+        if self.folded and self.kind in ("image", "video"):
+            out["folded_kind"] = self.kind  # what "mostra de novo" brings back
+        if self.kind == "video" and self.video is not None:
+            out["title"] = self.video["title"]
+            out["playing"] = self._video_status.playing and not self._user_paused
+        out["videos"] = video_player.VIDEO_IN_PANE  # the server plays videos here only when True
+        if not video_player.VIDEO_IN_PANE:
+            return out
+        if self.last_video is not None and (self.video is None or self.last_video["id"] != self.video["id"]):
+            out["video_card"] = {"title": self.last_video["title"]}  # "toca o vídeo" has one to play
         return out
 
     def _emit_state(self) -> None:
@@ -1033,6 +1299,13 @@ class GamePane(QWidget):
         `show` unfolds it; `close` closes and forgets (the pin too)."""
         action = str(msg.get("action") or ("open" if msg.get("items") else ""))
         spoken = str(msg.get("command") or "") not in ("", "click")
+        self._linger = None  # anything new on the pane: no self-close from before
+        try:
+            linger = float(msg.get("linger") or 0)
+        except (TypeError, ValueError):
+            linger = 0.0
+        if action == "open" and linger > 0 and (self.guide_build is not None or self.kind == "video"):
+            return  # a passing look never covers (or ends) a build guide or a video
         if action == "open":
             raw = msg.get("items") if isinstance(msg.get("items"), list) else []
             items, images = [], []
@@ -1062,7 +1335,11 @@ class GamePane(QWidget):
             self.folded = False
             self._show_image(mirror=True)
             self._open(animate=True)
-            self.coach.show("pane_open", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4)
+            if 0 < linger <= 60:
+                token = self._linger = object()
+                QTimer.singleShot(int(linger * 1000), lambda: self._linger_end(token))
+            else:
+                self.coach.show("pane_open", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4)
         elif action == "index":
             if not self.items:
                 return
@@ -1084,6 +1361,9 @@ class GamePane(QWidget):
         elif action == "unpin":
             if self.pinned is not None:
                 self.toggle_pin(emit=False)
+        elif action == "video":
+            if not self.video_command(msg):
+                return
         elif action == "back":
             self.fold(emit=False)
         elif action == "show":
@@ -1095,6 +1375,204 @@ class GamePane(QWidget):
         if spoken:
             self.pulse()
         self._emit_state()
+
+    # ---- a YouTube video ----------------------------------------------------------------
+    @staticmethod
+    def video_item(url: str, title: str = "", aspect=None) -> dict | None:
+        """{id, title, url, start, ratio} for a single YouTube video link, else None.
+        `ratio` (width / height): the server's `aspect` ("9:16" for a Short), else a
+        /shorts/ link is portrait, else 16:9."""
+        vid = video_player.video_id_of(url)
+        if vid is None:
+            return None
+        if aspect is None and "/shorts/" in str(url):
+            aspect = "9:16"
+        return {"id": vid, "title": " ".join(str(title or "").split())[:120] or "YouTube",
+                "url": str(url), "start": video_player.start_seconds_of(url), "ratio": video_ratio(aspect)}
+
+    def _video_ratio(self) -> float:
+        return float((self.video or {}).get("ratio") or 16 / 9)
+
+    def set_last_video(self, cards: list) -> None:
+        """The chat's newest cards arrived: the first YouTube video among them is
+        what "toca o vídeo" plays."""
+        for c in cards if isinstance(cards, list) else []:
+            if not isinstance(c, dict):  # junk from the wire is skipped, never a crash
+                continue
+            item = self.video_item(str(c.get("url") or ""), str(c.get("title") or ""), c.get("aspect"))
+            if item is not None:
+                self.last_video = item
+                self._emit_state()
+                return
+
+    def play_video(self, item: dict) -> None:
+        """Opens the pane on a video and starts it (the chat card's "No painel",
+        or the server's `video` open). No Edge: the link opens in the browser."""
+        if not video_player.VIDEO_IN_PANE:
+            return
+        if not self.player.available():
+            self._video_in_browser(item)
+            self.video_note.emit(ui(self.lang, "pane_video_noedge"))
+            return
+        self.video = dict(item)
+        self._user_paused = False
+        self._held = False
+        self._video_status = video_player.Snapshot("starting", item["id"])
+        self.kind = "video"
+        self.folded = False
+        self.coach.hide_all()
+        self._show_video()
+        if self.is_open:
+            self._fit_video_size()
+        self._open(animate=True)
+        # Ombri is still searching / speaking: the video loads and waits, and starts when Ombri has
+        # finished (owner's test 2026-12-04: both voices at once)
+        self._held = self._busy
+        self.player.open(item["id"], item.get("start") or 0, autoplay=not self._busy)
+        self._vtimer.start()
+        self._emit_state()
+
+    def video_command(self, msg: dict) -> bool:
+        """`op`: open (the message's `video` url, else the newest card) · play ·
+        pause · seek {seconds} · close. True when something was done."""
+        if not video_player.VIDEO_IN_PANE:
+            return False
+        op = str(msg.get("op") or "")
+        if op == "open":
+            raw = msg.get("video") if isinstance(msg.get("video"), dict) else None
+            item = self.video_item(str(raw.get("url") or ""), str(raw.get("title") or ""),
+                                   raw.get("aspect")) if raw else None
+            item = item or self.last_video
+            if item is None:
+                return False
+            self.play_video(item)
+            return True
+        if self.video is None:
+            return False
+        if op == "play":
+            self._user_paused = False
+            if self.folded:
+                self.unfold(emit=False)
+            if not self._busy:
+                self.player.play()
+            else:
+                self._held = True  # it starts when Ombri has finished speaking
+        elif op == "pause":
+            self._user_paused = True
+            self._held = False
+            self.player.pause()
+        elif op == "seek":
+            try:
+                seconds = int(msg.get("seconds") or 0)
+            except (TypeError, ValueError):
+                return False
+            if not seconds:
+                return False
+            self.player.seek(seconds)
+        elif op == "close":
+            self.close_pane(emit=False)
+        else:
+            return False
+        self._emit_state()
+        return True
+
+    def _toggle_play(self) -> None:
+        if self._video_status.playing and not self._held:
+            self.video_command({"op": "pause"})
+        else:
+            self.video_command({"op": "play"})
+
+    def _video_in_browser(self, item: dict | None = None) -> None:
+        item = item or self.video
+        if not item:
+            return
+        if self.video is not None and item is self.video:
+            self.video_command({"op": "pause"})
+        try:
+            chat_view.open_url(item["url"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"[pane] não consegui abrir {item.get('url')!r}: {exc}", flush=True)
+
+    def _show_video(self) -> None:
+        L = self.lang
+        self._set_caps(ui(L, "pane_video_caps"))
+        _elide(self.title, (self.video or {}).get("title", ""))
+        self.number.setText("")
+        for b in (self.btn_prev, self.btn_next, self.nav, self.btn_pin):
+            b.hide()
+        self._texts()
+        self.pages.setCurrentWidget(self.video_view)
+        self._place_content()
+        self._video_tick()
+
+    def _video_message(self, snap: "video_player.Snapshot") -> str:
+        if snap.status == "blocked":
+            return ui(self.lang, "pane_video_blocked")
+        if snap.status == "error":
+            return ui(self.lang, "pane_video_error")
+        if snap.status in ("starting", "idle"):
+            return ui(self.lang, "pane_video_loading")
+        return ""
+
+    def _video_tick(self) -> None:
+        if self.video is None:
+            self._vtimer.stop()
+            return
+        snap = self.player.snapshot()
+        self._video_status = snap
+        self.video_view.set_status(snap, self._video_message(snap))
+        self._sync_video_window()
+
+    def _video_rect(self) -> tuple[int, int, int, int] | None:
+        """The screen part of the video view in physical screen pixels (what
+        Win32 places Edge's window with), or None when it must be hidden."""
+        if (self.video is None or self.kind != "video" or self.phase != "open" or not self.isVisible()
+                or self._video_status.status in ("blocked", "error")):
+            return None
+        r = self.video_view.screen_rect()
+        top_left = self.video_view.mapTo(self, r.topLeft())
+        dpr = self.devicePixelRatioF()
+        try:
+            hwnd = int(self.winId())
+            self._native_hwnd = hwnd
+            rect = ctypes.wintypes.RECT()
+            if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):  # no real window (tests)
+                raise OSError("no window rect")
+            ox, oy = rect.left, rect.top
+        except (AttributeError, OSError, ValueError):
+            g = self.mapToGlobal(QPoint(0, 0))
+            ox, oy = round(g.x() * dpr), round(g.y() * dpr)
+        return (ox + round(top_left.x() * dpr), oy + round(top_left.y() * dpr),
+                round(r.width() * dpr), round(r.height() * dpr))
+
+    def _sync_video_window(self) -> None:
+        """Tell the player where the video goes - only when that changed (it was sent on every
+        250 ms tick, and Edge's window was re-placed four times a second)."""
+        if self.video is not None:
+            self._send_place(self._video_rect())
+
+    def _send_place(self, rect) -> None:
+        self.video_view.forwarding = rect is not None
+        if rect != self._sent_rect:
+            self._sent_rect = rect
+            self.player.place(rect)
+
+    def _video_mouse(self, kind: str, fx: float, fy: float) -> None:
+        if kind == "down":
+            self._linger = None  # the player took it: it stays
+        mouse = getattr(self.player, "mouse", None)
+        if mouse is not None:
+            mouse(kind, fx, fy)
+
+    def _fit_video_size(self) -> None:
+        """A video keeps its own shape (16:9, or 9:16 for a Short): the pane's height follows its width."""
+        geo = self.geometry()
+        size = video_pane_size(self._pane_size.width(), self._video_ratio(), self._screen_rect().size())
+        self.setGeometry(QRect(geo.topLeft(), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
+
+    def moveEvent(self, event) -> None:  # noqa: N802 - Edge's window follows the pane
+        super().moveEvent(event)
+        self._sync_video_window()
 
     @staticmethod
     def _same(a: dict, b: dict) -> bool:
@@ -1138,7 +1616,15 @@ class GamePane(QWidget):
             self._mirrored.add(key)
             self.visual_shown.emit(pane_store.item_meta(item), image)
 
+    def _linger_end(self, token: object) -> None:
+        """A lingering picture's time is up: it goes, unless the player touched
+        the pane (a click, a move, a pin) or something else came up meanwhile."""
+        if self._linger is token and self.is_open and self.kind == "image" and self.pinned is None:
+            self._linger = None
+            self.close_pane()
+
     def _nav(self, delta: int, emit: bool = True) -> None:
+        self._linger = None
         if self.kind == "guide":
             self.guide_step.emit(delta)  # the keeper moves; follow_guide() brings it here
             return
@@ -1155,6 +1641,7 @@ class GamePane(QWidget):
     def toggle_pin(self, emit: bool = True) -> None:
         """Pin the picture on screen (kept on this PC: the image and its
         source, client/gui/pane_store.py) or let it go."""
+        self._linger = None
         item = self.current_item()
         if self.kind != "image" or item is None:
             return
@@ -1177,6 +1664,10 @@ class GamePane(QWidget):
             return
         self.folded = True
         self.coach.hide_all()
+        if self.video is not None:
+            self.player.pause()  # folded = out of the way: it waits for "mostra" / "continua"
+            self._user_paused = True
+            self._send_place(None)
         self._close(animate=True)
         if emit:
             self._emit_state()
@@ -1189,6 +1680,8 @@ class GamePane(QWidget):
             self._show_guide_layer(animate=False)
         elif self.kind == "image" and self.items:
             self._show_image(mirror=False)
+        elif self.kind == "video" and self.video is not None:
+            self._show_video()
         else:
             return
         self._open(animate=True)
@@ -1203,7 +1696,20 @@ class GamePane(QWidget):
     def close_pane(self, emit: bool = True) -> None:
         """The X (or "fecha"): a guide closes through its keeper (the window's
         pane closes too); pictures are forgotten, the pin with them."""
-        if self.kind == "guide" and self.guide_build is not None:
+        if self.kind == "video":
+            self.player.close()
+            self.video = None
+            self._vtimer.stop()
+            self._video_status = video_player.Snapshot()
+            if self.items:  # pictures were up before the video: they come back
+                self.kind = "image"
+                self._show_image(mirror=False)
+                if self.is_open:
+                    self._place_window()
+                if emit:
+                    self._emit_state()
+                return
+        elif self.kind == "guide" and self.guide_build is not None:
             self.guide_close_requested.emit()  # follow_guide("") closes the glass
             return
         self.items, self.images, self.index, self.query, self.style = [], [], 0, "", []
@@ -1248,6 +1754,9 @@ class GamePane(QWidget):
         anchor = self.orb.orb_centre_global()
         self.side = "right" if anchor.x() > screen.center().x() else "left"
         w, h = self._pane_size.width(), self._pane_size.height()
+        if self.kind == "video":  # the video's shape + controls: the height follows the width
+            size = video_pane_size(w, self._video_ratio(), screen.size())
+            w, h = size.width(), size.height()
         slot = self._slot_centre(w, self.side)
         top_left = anchor - slot
         x = max(screen.left() + MARGIN, min(top_left.x(), screen.right() - w - MARGIN))
@@ -1289,12 +1798,16 @@ class GamePane(QWidget):
         self.title.setGeometry(inset, 16 if on_picture else 15, tw, max(10, th - (18 if on_picture else 15)))
         self._fit_caps()
         _elide(self.title, self.guide_name if self.kind == "guide" else
+               (self.video or {}).get("title", "") if self.kind == "video" else
                (self.current_item() or {}).get("title", ""))
         if on_picture:  # the picture under everything, edge to edge; the header floats on it
             self.pages.setGeometry(self.body.rect())
         else:
             self.pages.setGeometry(inner.x(), inner.y() + HEADER_H + 4, inner.width(), max(10, inner.height() - HEADER_H - 4))
         grip = self.grip_rect().translated(-pane.x(), -pane.y())
+        if self.video_view.grip_left != (self.side == "right"):  # the resize corner's side: the controls keep clear
+            self.video_view.grip_left = self.side == "right"
+            self.video_view.resizeEvent(None)
         self.image_view.set_grip(grip if on_picture and not self._click_through else None, self.side == "right")
         self.header.raise_()
         self.titles.update()
@@ -1341,6 +1854,8 @@ class GamePane(QWidget):
     def _start(self, phase: str, animate: bool) -> None:
         self.phase = phase
         self._t0 = time.monotonic()
+        if self.video is not None:
+            self._send_place(None)  # Edge's window cannot scale with the glass: away while it moves
         if not animate:
             self._finish()
             return
@@ -1363,6 +1878,7 @@ class GamePane(QWidget):
             self.ripple.raise_()
             if not self._topmost.isActive():
                 self._topmost.start(ov.TOPMOST_REASSERT_MS)
+            self._sync_video_window()
         elif self.phase == "closing":
             self.phase = "closed"
             centre = self.slot_centre_global()
@@ -1420,6 +1936,7 @@ class GamePane(QWidget):
     # ---- native window behaviour (the orb's) ----------------------------------------
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._native_hwnd = int(self.winId())
         if not self._native_setup_done:
             self._native_setup_done = True
             ov.apply_corner_rounding(self)
@@ -1436,9 +1953,11 @@ class GamePane(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802
         self._place_content()
         super().resizeEvent(event)
+        self._sync_video_window()
 
     # ---- mouse: drag like the orb, resize from the corner --------------------------
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        self._linger = None  # the player took it: it stays
         if event.button() != Qt.MouseButton.LeftButton or self.phase != "open":
             return
         pos = event.position().toPoint()
@@ -1465,6 +1984,12 @@ class GamePane(QWidget):
     def _resize_by(self, delta: QPoint, geo: QRect) -> None:
         screen = self._screen_rect().size()
         w0, h0 = geo.width() - 2 * MARGIN, geo.height() - 2 * MARGIN
+        if self.kind == "video":  # the screen keeps the video's shape: the width decides
+            dx = delta.x() if self.side == "left" else -delta.x()
+            size = video_pane_size(w0 + dx, self._video_ratio(), screen)
+            x = geo.left() if self.side == "left" else geo.right() + 1 - (size.width() + 2 * MARGIN)
+            self.setGeometry(QRect(QPoint(x, geo.top()), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
+            return
         if self.side == "left":  # the grip is bottom-right: the top-left corner stays
             size = clamp_pane_size(w0 + delta.x(), h0 + delta.y(), screen)
             self.setGeometry(QRect(geo.topLeft(), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
@@ -1479,7 +2004,7 @@ class GamePane(QWidget):
             return
         mode = self._drag[0]
         self._drag = None
-        if mode == "resize":
+        if mode == "resize" and self.kind != "video":  # a video's size never becomes the pictures' size
             pane_store.save_layout(self.layout_path, size=(self._pane_size.width(), self._pane_size.height()))
         self.orb.place_at_centre(self.slot_centre_global())  # the orb comes back where the pane is now
         pane_store.save_layout(self.layout_path, orb=(self.orb.x(), self.orb.y()))
