@@ -283,9 +283,18 @@ def close_game(proc, wait_s: float = CLOSE_WAIT_S) -> str:
         return "killed"
 
 
+# client/gamepad.py sets these for Ombri's own process (a controller needs no window). Minecraft 26.3+ runs on SDL
+# too: with the "dummy" video driver inherited it can't open a window, and a good repair read as a failed one.
+_OWN_ENV = ("SDL_VIDEODRIVER", "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "PYGAME_HIDE_SUPPORT_PROMPT")
+
+
+def _game_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() not in _OWN_ENV}
+
+
 def _spawn(argv: list[str], cwd: Path):
     return subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, env=_game_env())
 
 
 def _read_since(path: Path, start: float) -> str:

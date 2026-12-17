@@ -983,7 +983,7 @@ class ChatTurn(QWidget):
     def finish(self, outcome: str = "") -> None:
         """The turn is over. With no answer at all, the panel eases into a
         short grey line (cancelled / no connection)."""
-        if self.finished:
+        if self.finished and not (outcome == "agent" and not self.answer_text):
             return
         self.finished = True
         self.stop_work()
@@ -2940,7 +2940,8 @@ class ChatView(QWidget):
         note = outcome in ("note_saved", "note_discarded", "note_empty")
         if note and last.note_row.layout() is not None:
             last.show_note_result(outcome == "note_saved")
-        if not last.finished:
+        # a spoken question is closed as "Cancelado" on idle, a moment before main.py says a repair took it over
+        if not last.finished or (outcome == "agent" and not last.answer_text):
             last.finish("note" if note and last.note_row.layout() is not None else outcome)
             self._record(last)
         if outcome == "note_saved":
