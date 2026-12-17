@@ -45,12 +45,13 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from client import capture, ducking, voices
+from client import capture, ducking, music, voices
 from client.config import (
     _read_user_settings, load_client_settings, load_duck_settings, load_follow_up_seconds, load_saved_token,
-    load_saved_voice, load_show_in_recordings, load_voice_commands,
+    load_saved_voice, load_show_in_recordings, load_spotify_connected, load_voice_commands, save_user_settings,
 )
 from client.gui import motion
+from client.gui.connections_panel import MoreButton, ServiceBody, ServiceIcon, YouTubeBody
 from client.gui.fonts import BODY_FAMILY
 from client.gui.own_keys_panel import AdvancedSection
 from client.gui.settings_save import clean_token, submit
@@ -460,17 +461,7 @@ class SettingRow(QWidget):
         h = QHBoxLayout(self.head)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(10)
-        self.dot = StatusDot()
-        h.addWidget(self.dot)
-        self.title = _label("", size=14, color=TEXT)
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        h.addWidget(self.title, 3)
-        self.value = _label("", size=13, color=TEXT_2)
-        self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        h.addWidget(self.value, 2)
-        self.chev = _Chevron()
-        h.addWidget(self.chev)
+        self._fill_head(h)
         self.head.mouseReleaseEvent = lambda e: (  # type: ignore[method-assign]
             self.toggled.emit(self, not self.is_open) if e.button() == Qt.MouseButton.LeftButton else None)
         col.addWidget(self.head)
@@ -482,6 +473,19 @@ class SettingRow(QWidget):
         self.clip.setMaximumHeight(0)
         col.addWidget(self.clip)
         self._anim = None
+
+    def _fill_head(self, h: QHBoxLayout) -> None:
+        self.dot = StatusDot()
+        h.addWidget(self.dot)
+        self.title = _label("", size=14, color=TEXT)
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        h.addWidget(self.title, 3)
+        self.value = _label("", size=13, color=TEXT_2)
+        self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        h.addWidget(self.value, 2)
+        self.chev = _Chevron()
+        h.addWidget(self.chev)
 
     def set_open(self, on: bool, animate: bool = True) -> None:
         self.is_open = on
@@ -511,6 +515,55 @@ class SettingRow(QWidget):
         self.title.setText(title)
         self.value.setText(value)
         self.dot.set_state(state)
+
+
+class ConnectionRow(SettingRow):
+    """A service (owner, 2026-12-17, like Claude's connector list): its icon, its name in bold over one
+    grey line that says the state, a button when there is something to do, and "..." for the rest."""
+
+    def __init__(self, icon: str, body: QWidget) -> None:
+        self._icon = icon
+        super().__init__(body)
+        self.head.setFixedHeight(60)
+        self.clip.setEnabled(False)  # closed: Tab goes past what nobody sees
+
+    def _fill_head(self, h: QHBoxLayout) -> None:
+        h.setSpacing(12)
+        h.addWidget(ServiceIcon(self._icon))
+        words = QVBoxLayout()
+        words.setSpacing(1)
+        words.addStretch(1)
+        self.title = _label("", size=14, color=TEXT)
+        self.title.setStyleSheet(self.title.styleSheet() + " font-weight: 600;")
+        self.value = _label("", size=12, color=TEXT_2)
+        for w in (self.title, self.value):
+            w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            words.addWidget(w)
+        words.addStretch(1)
+        h.addLayout(words, 1)
+        self.act = SettingsPanel._button()
+        self.act.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.act.hide()
+        h.addWidget(self.act)
+        self.chev = MoreButton()
+        self.chev.clicked.connect(lambda: self.toggled.emit(self, not self.is_open))
+        h.addWidget(self.chev)
+
+    def set_open(self, on: bool, animate: bool = True) -> None:
+        self.clip.setEnabled(on)
+        super().set_open(on, animate)
+
+    def set_texts(self, title: str, value: str, more: str, act: str = "") -> None:
+        """`more`: what "..." is called by a screen reader. `act`: the button, "" for none."""
+        self.title.setText(title)
+        self.value.setText(value)
+        self.value.setToolTip(value)
+        self.chev.setAccessibleName(f"{title}: {more}")
+        self.chev.setAccessibleDescription(value)
+        self.chev.setToolTip(more)
+        self.act.setText(act)
+        self.act.setAccessibleName(f"{title}: {act}")
+        self.act.setVisible(bool(act))
 
 
 class SettingsCard(QFrame):
@@ -838,12 +891,45 @@ class SettingsPanel(QWidget):
         self.row_follow = self._row(self.card_game, self._wrap(self.follow_box.row()))
         form.addWidget(self.card_game)
 
+        # -- Conexões: the player's music (client/music.py) ------------------------------------
+        self.card_connections = SettingsCard()
+        self.card_connections.setStyleSheet(f"QPushButton#small:focus {{ border: 1px solid {TEXT_2}; }}"
+                                            f"QPushButton#textlink:focus {{ color: {TEXT}; }}"
+                                            f"QPushButton#small:disabled {{ background: transparent; color: {TEXT_3};"
+                                            " border: 1px solid rgba(255,255,255,0.08); }")
+        self.services = {s: ServiceBody(s) for s in ("spotify", "youtube_music")}
+        self.youtube = YouTubeBody()
+        self.youtube.setVisible(False)  # until ui_process gives the player (set_youtube)
+        both = QWidget()  # the videos' and the songs' YouTube, one row
+        lay = QVBoxLayout(both)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        lay.addWidget(self.youtube)
+        lay.addWidget(self.services["youtube_music"])
+        self.row_youtube = self._add_row(self.card_connections, ConnectionRow("youtube", both))
+        self.row_youtube.act.clicked.connect(self._youtube_sign_in)
+        self.row_spotify = self._add_row(self.card_connections, ConnectionRow("spotify", self.services["spotify"]))
+        self.row_spotify.act.clicked.connect(lambda: self._spotify_connect(True))
+        self.services["spotify"].switched.connect(self._spotify_connect)
+        self._yt_timer = QTimer(self)  # its state changes by itself (the sign-in window closes)
+        self._yt_timer.setInterval(700)
+        self._yt_timer.timeout.connect(self._youtube_row)
+        form.addWidget(self.card_connections)
+        self.spotify_here = False
+        for body in self.services.values():
+            body.changed.connect(self._row_values)
+
         # -- Privacidade ---------------------------------------------------------------------
         self.card_privacy = SettingsCard()
         self.history_box = CheckRow()
         self.row_history = self._row(self.card_privacy, self._wrap(self.history_box.row()))
         self.rec_box = CheckRow()
         self.row_rec = self._row(self.card_privacy, self._wrap(self.rec_box.row()))
+        # "Share my questions" (server/anon_questions.py): shown only when the server
+        # advertises it (store on, privacy text live) - set_share_available().
+        self.share_box = CheckRow()
+        self.row_share = self._row(self.card_privacy, self._wrap(self.share_box.row()))
+        self.row_share.setVisible(False)
         rem_body = QWidget()
         rr = QHBoxLayout(rem_body)
         rr.setContentsMargins(0, 0, 0, 0)
@@ -889,15 +975,22 @@ class SettingsPanel(QWidget):
         self.language_box.currentIndexChanged.connect(self._language_changed)
         self.voice_box.currentIndexChanged.connect(lambda _i: self._diff())
         self.field.textChanged.connect(lambda _t: self._diff())
-        for box in (self.voice_cmd_box, self.follow_box, self.history_box, self.rec_box):
+        for box in (self.voice_cmd_box, self.follow_box, self.history_box, self.rec_box, self.share_box):
             box.toggled.connect(lambda _on: self._diff())
         self.duck_box.toggled.connect(self._duck_changed)
         self.duck_slider.valueChanged.connect(self._duck_changed)
         self.reload()
 
+    def set_share_available(self, on: bool) -> None:
+        """The server advertises "share_questions" (main_window.set_features)."""
+        self.row_share.setVisible(bool(on))
+
     # ------------------------------------------------------------------ building blocks
     def _row(self, card: SettingsCard, body: QWidget) -> SettingRow:
-        row = card.add(SettingRow(body))
+        return self._add_row(card, SettingRow(body))
+
+    def _add_row(self, card: SettingsCard, row: SettingRow) -> SettingRow:
+        card.add(row)
         row.toggled.connect(self._row_toggled)
         self.rows.append(row)
         return row
@@ -957,10 +1050,14 @@ class SettingsPanel(QWidget):
         # changed here: leaving it alone must not read as the player's "no".
         self.history_was_on = _read_user_settings().get("play_history") is True
         self.history_box.setChecked(self.history_was_on)
+        # Saved only if changed here, like the play history: leaving it alone is not an answer.
+        self.share_was_on = _read_user_settings().get("share_questions") is True
+        self.share_box.setChecked(self.share_was_on)
         self.follow_box.setChecked(load_follow_up_seconds() > 0)
         self.voice_cmd_box.setChecked(load_voice_commands())
         self.status.setText("")
         self.advanced.reload(self.ui_language)
+        self.spotify_here = music.Backend().spotify_installed()
         self.duck_grid.set_counts(ducking.daily_counts(30))
         self._loading = False
         self.base = self._values()
@@ -972,6 +1069,7 @@ class SettingsPanel(QWidget):
                 "vcmd": self.voice_cmd_box.isChecked(), "duck_on": self.duck_box.isChecked(),
                 "duck_level": self.duck_slider.value(), "follow": self.follow_box.isChecked(),
                 "history": self.history_box.isChecked(), "rec": self.rec_box.isChecked(),
+                "share": self.share_box.isChecked(),
                 "token": bool(clean_token(self.field.text()))}
 
     def _s(self, key: str, **kw) -> str:
@@ -999,6 +1097,12 @@ class SettingsPanel(QWidget):
         self.intro.setText(u("set_intro"))
         self.card_voice.caps.setText(u("set_card_voice").upper())
         self.card_game.caps.setText(u("set_card_game").upper())
+        self.card_connections.caps.setText(u("set_card_connections").upper())
+        self.services["spotify"].connected = load_spotify_connected()
+        for service, body in self.services.items():
+            body.reload(self.ui_language, self.spotify_here if service == "spotify" else True)
+        self.youtube.reload(self.ui_language)
+        self._youtube_row()
         self.card_privacy.caps.setText(u("set_card_privacy").upper())
         self.card_account.caps.setText(u("set_card_account").upper())
         self.listen_btn.setText(s("listen"))
@@ -1014,12 +1118,51 @@ class SettingsPanel(QWidget):
         self.follow_box.setText(s("follow_on"))
         self.voice_cmd_box.setText(s("vcmd_on"))
         self.history_box.setText(s("history_on"))
+        self.share_box.setText(s("share_on"))
         self.advanced.relabel(self.ui_language)
         self.duck_grid.texts.update(title=u("duck_grid_title"), period=u("duck_grid_period"),
                                     many=u("duck_many"), few=u("duck_few"), none=u("duck_none"))
         self.duck_grid.setVisible(self.duck_grid.has_data())
         self.duck_grid.update()
         self._duck_changed()
+
+    def set_youtube(self, player) -> None:
+        from client import video_player
+
+        if video_player.VIDEO_IN_PANE:
+            self.youtube.player = player
+            self.youtube.setVisible(True)
+            self._youtube_row()
+            self._yt_timer.start()
+
+    def _youtube_row(self) -> None:
+        u = self._u
+        if self.youtube.player is None:  # no player here: YouTube Music in the browser still obeys
+            self.row_youtube.set_texts("YouTube", u("conn_value_youtube_music"), u("conn_more"))
+            return
+        shown = (self.youtube.shown(), self.youtube.signed_in(), self.ui_language)
+        if shown != getattr(self, "_yt_shown", None):
+            self._yt_shown = shown
+            self.youtube.reload(self.ui_language)
+            # never "connected": Ombri doesn't look whether someone is signed in
+            self.row_youtube.set_texts("YouTube", u(f"conn_yt_value_{shown[0]}"), u("conn_more"),
+                                       u("conn_sign_in") if self.youtube.row_signs_in() else "")
+
+    def _youtube_sign_in(self) -> None:
+        self.youtube.sign_in()
+        self._youtube_row()
+
+    def _spotify_connect(self, on: bool) -> None:
+        """At once, not with "Salvar": the next command already follows it (client/music.py)."""
+        body = self.services["spotify"]
+        try:
+            save_user_settings(spotify_connected=on)
+        except OSError:
+            body.say_not_saved()
+            return
+        body.connected = on
+        body.reload(self.ui_language)
+        self._row_values()
 
     def _row_values(self) -> None:
         """Each row's title, value text and status dot, from the widgets now."""
@@ -1036,6 +1179,8 @@ class SettingsPanel(QWidget):
                                   "on" if self.follow_box.isChecked() else "off")
         self.row_history.set_texts(u("set_history"), self._onoff(self.history_box.isChecked()),
                                    "on" if self.history_box.isChecked() else "off")
+        self.row_share.set_texts(u("set_share"), self._onoff(self.share_box.isChecked()),
+                                 "on" if self.share_box.isChecked() else "off")
         self.row_rec.set_texts(u("set_rec"), u("set_yes" if self.rec_box.isChecked() else "set_no"),
                                "on" if self.rec_box.isChecked() else "off")
         n = capture.remembered_count()
@@ -1048,6 +1193,10 @@ class SettingsPanel(QWidget):
             tok, state = u("set_token_none"), "attention"
         self.row_token.set_texts(u("set_token"), tok, state)
         self.row_keys.set_texts(u("set_keys"), "", "off")
+        # what Ombri found: nothing here needs filling in
+        on = self.services["spotify"].connected
+        self.row_spotify.set_texts("Spotify", u("conn_value_off" if not on else "conn_value_spotify" if self.spotify_here
+                                                else "conn_value_web"), u("conn_more"), "" if on else u("conn_connect"))
 
     def _duck_changed(self, *_args) -> None:
         on = self.duck_box.isChecked()
@@ -1067,6 +1216,8 @@ class SettingsPanel(QWidget):
                   "voice_commands": self.voice_cmd_box.isChecked()}
         if self.history_box.isChecked() != self.history_was_on:
             fields["play_history"] = self.history_box.isChecked()
+        if self.share_box.isChecked() != self.share_was_on:
+            fields["share_questions"] = self.share_box.isChecked()
         return fields
 
     # ------------------------------------------------------------------ the plan card
@@ -1083,7 +1234,7 @@ class SettingsPanel(QWidget):
         if now["voice"] != base["voice"]:
             out.append(("voice", u("set_voice"), voices.get(base["voice"]).name, voices.get(now["voice"]).name))
         for key, label, word in (("vcmd", "set_vcmd", self._onoff), ("follow", "set_follow", self._onoff),
-                                 ("history", "set_history", self._onoff),
+                                 ("history", "set_history", self._onoff), ("share", "set_share", self._onoff),
                                  ("rec", "set_rec", lambda on: u("set_yes" if on else "set_no"))):
             if now[key] != base[key]:
                 out.append((key, u(label), word(base[key]), word(now[key])))
@@ -1133,7 +1284,7 @@ class SettingsPanel(QWidget):
             self.field.setText("")
         else:
             box = {"vcmd": self.voice_cmd_box, "follow": self.follow_box, "history": self.history_box,
-                   "rec": self.rec_box}[field]
+                   "rec": self.rec_box, "share": self.share_box}[field]
             box.setChecked(b[field])
         self.plan.kept.discard(field)
         self._diff()

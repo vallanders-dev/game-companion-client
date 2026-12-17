@@ -90,10 +90,13 @@ _WINDOWS_APPS = ("microsoft.minecraftuwp_", "microsoft.minecraftwindowsbeta_")
 # the loader's own marks on a Java command line, checked in this order (NeoForge
 # before Forge: a NeoForge line also says "forge" in places)
 _LOADER_MARKS = (
-    ("quilt", ("org.quiltmc.loader",)),
-    ("fabric", ("net.fabricmc.loader",)),
-    ("neoforge", ("--fml.neoforgeversion", "neoforgeclient", "net.neoforged")),
-    ("forge", ("--fml.forgeversion", "forgeclient", "net.minecraftforge")),
+    # (the library paths are marks too: Prism and MultiMC put the loader's jar on -cp and send the rest
+    # on stdin, e.g. libraries\net\fabricmc\fabric-loader\0.16.10\fabric-loader-0.16.10.jar)
+    ("quilt", ("org.quiltmc.loader", "quilt-loader-")),
+    ("fabric", ("net.fabricmc.loader", "fabric-loader-")),
+    ("neoforge", ("--fml.neoforgeversion", "neoforgeclient", "net.neoforged", "\\neoforged\\", "/neoforged/")),
+    ("forge", ("--fml.forgeversion", "forgeclient", "net.minecraftforge", "\\minecraftforge\\",
+               "/minecraftforge/")),
 )
 OFFICIAL_BRAND = "-dminecraft.launcher.brand=minecraft-launcher"
 # Which launcher started a Java game, from marks on its command line (the
@@ -243,6 +246,39 @@ def pick_java_args(command_line: str | None) -> tuple[str | None, str | None]:
     return version_id, game_dir
 
 
+INSTANCE_ENTRY_POINTS = ("org.prismlauncher.entrypoint", "org.multimc.entrypoint")
+
+
+def instance_game_dir(command_line: str | None) -> str | None:
+    """Prism Launcher and MultiMC send the game's arguments (its --gameDir too) on stdin, so the
+    command line has none (PrismLauncher LauncherPartLaunch.cpp, read 2026-12-13). It does carry
+    -Djava.library.path=<instance>/natives: the instance folder is its parent, and the game folder
+    is that instance's "minecraft" (or ".minecraft", MultiMC's older name) - taken only when the
+    instance's own mmc-pack.json is there, so a guessed folder is never used."""
+    if not command_line:
+        return None
+    lowered = command_line[:COMMAND_LINE_MAX_BYTES].lower()
+    if not any(m in lowered for m in INSTANCE_ENTRY_POINTS):
+        return None
+    natives = None
+    for token in split_command_line(command_line[:COMMAND_LINE_MAX_BYTES]):
+        if token.startswith("-Djava.library.path="):
+            natives = token[len("-Djava.library.path="):].split(";")[0].strip()
+            break
+    if not natives:
+        return None
+    try:
+        instance = Path(natives).parent
+        if not (instance / "mmc-pack.json").is_file():
+            return None
+        for name in ("minecraft", ".minecraft"):
+            if (instance / name).is_dir():
+                return str(instance / name)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def loader_from_id(version_id: str | None) -> str | None:
     """The loader a launcher's version id names: "fabric-loader-0.16.10-1.21.4"
     -> "fabric", "quilt-loader-...", "neoforge-21.1.80", "1.21.1-forge-52.0.40";
@@ -353,6 +389,8 @@ def unicode_string_text(raw: bytes, base_address: int, pointer_size: int) -> str
 _CACHE: dict = {"key": None, "value": None, "at": 0.0}
 # kept on this PC only, for client/mod_install.py: never sent, never logged
 _TARGET: dict = {"game_dir": None, "launcher": None, "front": None, "front_at": 0.0}
+# the last Java game read while it ran (client/last_played.py keeps it for when it is closed); same rules
+_LAST_JAVA: dict = {"game_dir": None, "launcher": None, "version": None, "loader": None, "at": 0.0}
 FRONT_FRESH_S = 2 * 3600  # "where you play" holds this long after the game was last read
 
 
@@ -360,6 +398,11 @@ def java_install_target() -> tuple[str | None, str | None]:
     """(the running Java game's folder, "official" / "other") from the last
     read, or (None, None) - no game read yet, or Bedrock."""
     return _TARGET["game_dir"], _TARGET["launcher"]
+
+
+def java_last_read() -> dict:
+    """The last Java game read while it ran: folder, launcher, version, loader and when (wall clock)."""
+    return dict(_LAST_JAVA)
 
 
 def minecraft_front(now: float | None = None) -> str | None:
@@ -396,10 +439,19 @@ def _read(pid: int, exe_path: Path | None, title: str) -> dict | None:
     command_line = package = options = None
     if edition == "java":
         command_line = _command_line(pid)
+        if command_line is None and not process_alive(pid):
+            # closed since the window was matched: what was read while it ran stays (an empty read here
+            # used to wipe the folder, and "atualiza meus mods" then found no mods)
+            return context_of(exe_path, title)
         _version_id, game_dir = pick_java_args(command_line)
+        game_dir = game_dir or instance_game_dir(command_line)  # Prism / MultiMC: no --gameDir on it
         _TARGET.update(game_dir=game_dir, launcher=launcher_from_command_line(command_line),
                        front=launcher_name_from_command_line(command_line), front_at=time.monotonic())
         options = _read_text(_java_options_path(game_dir))  # None without the folder: no guessed file
+        known = context_of(exe_path, title, command_line)
+        if game_dir and known and known["version"]:
+            _LAST_JAVA.update(game_dir=game_dir, launcher=_TARGET["front"], version=known["version"],
+                              loader=known["loader"], at=time.time())
     else:
         _TARGET.update(front="bedrock", front_at=time.monotonic())
         package = _package_full_name(pid)
@@ -499,6 +551,31 @@ def _command_line(pid: int) -> str | None:
             k32.CloseHandle(handle)
     except Exception:  # noqa: BLE001 - not Windows, Windows 8 or older, ctypes failure
         return None
+
+
+def process_alive(pid: int | None) -> bool:
+    """The process still runs. Windows refusing to say (an elevated game) counts as running."""
+    if not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED; a process that is gone says 87
+        try:
+            code = wintypes.DWORD(0)
+            return not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 - not Windows
+        return False
 
 
 def _package_full_name(pid: int) -> str | None:

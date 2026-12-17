@@ -460,6 +460,10 @@ class ServerSession:
                 continue
             if key == "skin" and not self.supports("skins"):
                 continue
+            if key == "agent" and not self.supports("agent"):
+                continue
+            if key == "music" and not self.supports("music"):
+                continue
             clean[key] = value
         return Speculator(self, turn_id, game, clean)
 
@@ -739,6 +743,9 @@ class ServerSession:
         on_mods=None,
         skin: dict | None = None,
         on_skin=None,
+        agent: bool = False,
+        music: dict | None = None,
+        on_music=None,
         early_frame: "EarlyFrame | None" = None,
     ) -> dict:
         """One ask-turn, start to finish - blocks until `turn_result`
@@ -780,6 +787,10 @@ class ServerSession:
         style words of the pictures, the guide - sent only when the server
         advertises "visual"; `on_visual(body)` gets the server's `visual`
         message (pictures for the pane, or a command on it).
+        `music` (2026-12-11, client/music.py): {"active"} - this app can control
+        the player's music - sent only when the server advertises "music";
+        `on_music(body)` does the action a `music` message asks for and returns
+        the `music_result` message to send back.
         `early_frame` (2026-11-26, EarlyFrame): this turn's picture already went
         to the server at the first spoken word - the turn says so instead of
         sending it again; if the connection was remade since (or the send had
@@ -825,6 +836,11 @@ class ServerSession:
             msg["play_history"] = play_history  # for the morning report; see client/play_history.py
         if play_history_unasked:
             msg["play_history_unasked"] = True  # a morning report asks first
+        if self.supports("share_questions"):
+            from client.config import load_share_questions
+
+            if load_share_questions():
+                msg["share_question"] = True  # the player ticked it: kept with no id (server/anon_questions.py)
         if guide is not None and self.supports("build_guide"):
             msg["guide"] = guide  # the Build pane's state; the server stays stateless about it
         if game_context is not None and self.supports("game_context"):
@@ -835,6 +851,10 @@ class ServerSession:
             msg["mods"] = mods  # a Minecraft install plan on screen (client/mod_install.py), the launcher kind
         if skin is not None and self.supports("skins"):
             msg["skin"] = skin  # {"active"}: a skin Ombri drew is on screen (client/skin_save.py)
+        if agent and self.supports("agent"):
+            msg["agent"] = True  # this app runs level-3 tasks (client/agent_session.py): a lag / crash complaint starts one
+        if music is not None and on_music is not None and self.supports("music"):
+            msg["music"] = music  # {"active"}: music open on this PC (client/music.py)
         frames: list = [json.dumps(msg)]
         if screenshot_bytes is not None and not msg.get("early_frame"):
             frames.append(screenshot_bytes)
@@ -849,11 +869,11 @@ class ServerSession:
 
         return self._pump(turn_id, cancel, on_state, on_meta, on_text, on_audio, on_usage, record_reply,
                           on_cards=on_cards, on_guide=on_guide, on_visual=on_visual, on_mods=on_mods, on_skin=on_skin,
-                          on_detail=on_detail)
+                          on_detail=on_detail, on_music=on_music)
 
     def _pump(self, turn_id: str, cancel, on_state, on_meta, on_text, on_audio, on_usage,
               record_reply=None, on_cards=None, on_guide=None, on_visual=None, on_mods=None, on_skin=None,
-              on_detail=None) -> dict:
+              on_detail=None, on_music=None) -> dict:
         cancel_sent = False
         while True:
             if cancel is not None and cancel.is_set() and not cancel_sent:
@@ -908,10 +928,29 @@ class ServerSession:
             elif mtype == "skin" and on_skin is not None:
                 # a Minecraft skin Ombri drew (op "show"), or "save" (server/skins.py)
                 on_skin({k: v for k, v in data.items() if k not in ("type", "turn_id")})
+            elif mtype == "music" and on_music is not None:
+                # an action on the player's music, done now; the server waits for how it went
+                if cancel is not None and cancel.is_set():
+                    continue  # interrupted: nothing is done
+                # off this loop (up to ACTION_TIMEOUT): the socket keeps being read, and an F8
+                # press still sends turn_cancel meanwhile (PR #48 review)
+                threading.Thread(target=self._music_action, args=(self._ws, on_music, data),
+                                 name="music-action", daemon=True).start()
             elif mtype == "turn_result":
                 return data
             # anything else (a stray note_prompt/stt_result meant for a
             # different flow): ignored here - this is the ask-turn pump only.
+
+    @staticmethod
+    def _music_action(ws, on_music, data: dict) -> None:
+        try:
+            reply = on_music(data)
+        except Exception:  # noqa: BLE001 - result_message never raises; the server's wait says "failed"
+            return
+        try:
+            ws.send(json.dumps(reply))  # the sync client's send may run beside recv
+        except Exception:  # noqa: BLE001 - dead connection: the pump's recv reports it
+            pass
 
     # -- F6 remember-note (multi-round) --------------------------------------
     @_exclusive

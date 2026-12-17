@@ -23,3 +23,8 @@ vosk==0.3.45
 # arrive with other packages; the floors make an update pull in the fixed versions.
 requests>=2.33.0
 certifi>=2026.10.18
+# The player's music, through Windows' own media list (client/music.py). PyWinRT, MIT; all four one version.
+winrt-runtime==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
+winrt-Windows.Media.Control==3.2.1

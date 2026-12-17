@@ -85,8 +85,8 @@ class KeyCard(QWidget):
         for p in own_keys.PROVIDERS[category]:
             self.provider.addItem(PROVIDER_NAMES[p], p)
         self.provider.currentIndexChanged.connect(self._provider_changed)
-        self.provider.setVisible(self.provider.count() > 1)  # one provider: the subtitle names it
         body.addWidget(self.provider)
+        self.provider.setVisible(self.provider.count() > 1)  # one provider: the subtitle names it
 
         key_row = QHBoxLayout()
         key_row.setSpacing(8)
@@ -103,8 +103,8 @@ class KeyCard(QWidget):
         self.voice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.voice.setMinimumContentsLength(12)
         self.voice.currentIndexChanged.connect(self._voice_changed)
-        self.voice.setVisible(category == "voice")
         body.addWidget(self.voice)
+        self.voice.setVisible(category == "voice")  # after addWidget: shown before, it flashed as its own window
 
         foot = QHBoxLayout()
         self.status = _label(size=12, color=TEXT_3)

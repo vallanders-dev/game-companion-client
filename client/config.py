@@ -174,6 +174,16 @@ def _read_user_settings() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def load_share_questions() -> bool:
+    """The "share my questions anonymously" tick (owner 2026-12-07,
+    server/anon_questions.py): off unless the player ticked it."""
+    return _read_user_settings().get("share_questions") is True
+
+
+def share_questions_unasked() -> bool:
+    return not isinstance(_read_user_settings().get("share_questions"), bool)
+
+
 def load_saved_token() -> str:
     return str(_read_user_settings().get("token", "")).strip()
 
@@ -228,6 +238,12 @@ def load_follow_up_seconds() -> float:
         except ValueError:
             pass
     return DEFAULT_FOLLOW_UP_SECONDS if _read_user_settings().get("follow_up", True) else 0.0
+
+
+def load_spotify_connected() -> bool:
+    """Settings > Connections > Spotify: False after "Disconnect" (client/music.py leaves Spotify alone).
+    Read fresh each time, so the switch applies to the next command."""
+    return _read_user_settings().get("spotify_connected", True) is not False
 
 
 def load_voice_commands() -> bool:

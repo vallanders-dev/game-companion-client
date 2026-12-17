@@ -124,6 +124,9 @@ VIDEO_PORTRAIT_MAX_H = 0.72  # a portrait pane is at most this share of the scre
 VIDEO_CONTROLS_H = 34
 VIDEO_WARM_MS = 4000  # after the app starts: Edge starts hidden (video_player.warm)
 VIDEO_POLL_MS = 250
+SONG_WAIT_S = 6.0      # "play X": how long Ombri waits for YouTube to start it before saying it is loading
+SONG_CLOSE_MS = 2500   # a song that ended: the pane goes by itself
+VOLUME_STEP = 0.2
 SEEK_STEP = 10    # the -10 s / +10 s buttons
 BUSY_STATES = ("ouvindo", "pensando", "pesquisando", "falando")  # the video waits while Ombri works
 
@@ -762,6 +765,7 @@ class _VideoView(QWidget):
     seek = Signal(int)
     play_toggled = Signal()
     open_link = Signal()
+    sign_in = Signal()
     mouse = Signal(str, float, float)  # down / up / move over the screen, as fractions of it
 
     def __init__(self) -> None:
@@ -784,6 +788,11 @@ class _VideoView(QWidget):
         self.pause.clicked.connect(lambda *_: self.play_toggled.emit())
         self.link.clicked.connect(lambda *_: self.open_link.emit())
         self.pause.hide()
+        # YouTube wants an account: on the dark plate under the line, only while no video shows
+        self.sign = _TextButton("")
+        self.sign.setParent(self)
+        self.sign.clicked.connect(lambda *_: self.sign_in.emit())
+        self.sign.hide()
 
     def set_texts(self, lang: str) -> None:
         self.back.setToolTip(ui(lang, "pane_video_back"))
@@ -791,6 +800,13 @@ class _VideoView(QWidget):
         self.play.setToolTip(ui(lang, "pane_video_play"))
         self.pause.setToolTip(ui(lang, "pane_video_pause"))
         self.link.setToolTip(ui(lang, "pane_video_open"))
+        self.sign.setText(ui(lang, "pane_video_signin_btn"))
+        self._place_sign()
+
+    def _place_sign(self) -> None:
+        self.sign.adjustSize()
+        r = self.screen_rect()
+        self.sign.move(r.center().x() - self.sign.width() // 2, min(r.bottom() - BTN - 10, r.center().y() + 34))
 
     def screen_rect(self) -> QRect:
         return QRect(0, 0, self.width(), max(10, self.height() - VIDEO_CONTROLS_H - 6))
@@ -826,6 +842,7 @@ class _VideoView(QWidget):
         playing = snap.playing
         self.play.setVisible(not playing)
         self.pause.setVisible(playing)
+        self.sign.setVisible(snap.status == "blocked" and snap.error == "signin")
         self.time.setText(f"{fmt_time(snap.time)} / {fmt_time(snap.duration)}" if snap.duration else "")
         if message != self.message:
             self.message = message
@@ -842,6 +859,7 @@ class _VideoView(QWidget):
             w.move(x, y)
             x += (w.width() if isinstance(w, _TextButton) else BTN) + 6
         self.time.setGeometry(x + 4, y, max(10, self.width() - x - 4 - BTN - 8), BTN)
+        self._place_sign()
         self.link.move(self.width() - BTN - (8 if self.grip_left else GRIP + 6), y)
         if event is not None:
             super().resizeEvent(event)
@@ -858,7 +876,8 @@ class _VideoView(QWidget):
             f = p.font()
             f.setPointSizeF(10)
             p.setFont(f)
-            p.drawText(r.adjusted(16, 0, -16, 0), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+            lift = BTN + 14 if not self.sign.isHidden() else 0  # the line sits above its button
+            p.drawText(r.adjusted(16, 0, -16, -lift), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
                        self.message)
         p.end()
 
@@ -876,6 +895,7 @@ class GamePane(QWidget):
     guide_close_requested = Signal()        # the X on a guide: the keeper closes it everywhere
     visual_shown = Signal(dict, object)     # (item meta, QImage): the chat mirrors it
     hidden_by_fullscreen = Signal()         # opened under exclusive fullscreen: say so (once per run)
+    song_result = Signal(dict)              # how "play X" went: {"n", "status"} (ui_process -> main.py)
     video_note = Signal(str)                # a line for the chat about a video ("abri no navegador")
 
     def __init__(self, orb: ov.OverlayWindow, store_dir: Path | None = None) -> None:
@@ -931,6 +951,9 @@ class GamePane(QWidget):
         self._held = False                    # paused because Ombri is listening / speaking
         self._busy = False
         self._video_status = video_player.Snapshot()
+        self._said_playing = False            # what the last state sent said
+        self._song_wait: tuple | None = None  # (n, until): "play X" waits to hear whether YouTube plays it
+        self._signing = False                 # YouTube's sign-in window is open: the video comes back after
 
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
@@ -1001,6 +1024,7 @@ class GamePane(QWidget):
         self.video_view.play_toggled.connect(self._toggle_play)
         self.video_view.open_link.connect(self._video_in_browser)
         self.video_view.mouse.connect(self._video_mouse)
+        self.video_view.sign_in.connect(lambda: self.player.sign_in())
         self.ripple = _RippleLayer(self.body)
         self.body.hide()
 
@@ -1106,7 +1130,7 @@ class GamePane(QWidget):
         self._busy = busy
         if self.video is None:
             return
-        if busy and self._video_status.playing:
+        if busy and not self._user_paused and (self._video_status.playing or self._video_status.status == "starting"):
             # the mic must not hear the video, and Ombri must be heard: it waits
             self._held = True
             self.player.pause()
@@ -1151,15 +1175,23 @@ class GamePane(QWidget):
             out["folded_kind"] = self.kind  # what "mostra de novo" brings back
         if self.kind == "video" and self.video is not None:
             out["title"] = self.video["title"]
-            out["playing"] = self._video_status.playing and not self._user_paused
+            out["playing"] = self._plays()
+            out["song"] = self.video.get("song") is True  # "play X": music, not a video to watch
         out["videos"] = video_player.VIDEO_IN_PANE  # the server plays videos here only when True
         if not video_player.VIDEO_IN_PANE:
             return out
+        out["songs"] = self.player.available()  # for main.py: "play X" goes here, not to a browser
         if self.last_video is not None and (self.video is None or self.last_video["id"] != self.video["id"]):
             out["video_card"] = {"title": self.last_video["title"]}  # "toca o vídeo" has one to play
         return out
 
+    def _plays(self) -> bool:
+        """It plays, or only waits for Ombri to finish."""
+        return not self._user_paused and (self._video_status.playing or (
+            self._held and self._video_status.status in ("starting", "paused")))
+
     def _emit_state(self) -> None:
+        self._said_playing = self.video is not None and self._plays()
         self.state_changed.emit(self.state())
 
     # ---- the guide (the window's GuideKeeper keeps it; this follows) ---------
@@ -1187,6 +1219,7 @@ class GamePane(QWidget):
             self.guide_layer = max(1, min(int(msg.get("layer") or 1), self.guide_total))
             if not self.materials_by_layer and isinstance(msg.get("materials"), list):
                 self.materials_by_layer = [list(msg["materials"])] * self.guide_total
+            self._leave_video()
             self.kind = "guide"
             self.folded = False
             self.guide_view.set_build(build, self.lang)
@@ -1331,6 +1364,7 @@ class GamePane(QWidget):
             if self.pinned is not None and not any(self._same(i, self.pinned) for i in items):
                 self.pinned = None  # new pictures replace a pinned one only when the server says so
                 pane_store.clear_pin(self.store_dir)
+            self._leave_video()
             self.kind = "image"
             self.folded = False
             self._show_image(mirror=True)
@@ -1414,6 +1448,7 @@ class GamePane(QWidget):
             self._video_in_browser(item)
             self.video_note.emit(ui(self.lang, "pane_video_noedge"))
             return
+        self._end_song_wait("failed")  # another video took its place
         self.video = dict(item)
         self._user_paused = False
         self._held = False
@@ -1428,9 +1463,57 @@ class GamePane(QWidget):
         # Ombri is still searching / speaking: the video loads and waits, and starts when Ombri has
         # finished (owner's test 2026-12-04: both voices at once)
         self._held = self._busy
-        self.player.open(item["id"], item.get("start") or 0, autoplay=not self._busy)
-        self._vtimer.start()
+        if item.get("song"):
+            self.player.open(item["id"], 0, autoplay=not self._busy, probe=self._busy)
+        else:
+            self.player.open(item["id"], item.get("start") or 0, autoplay=not self._busy)
+        self._vtimer.start(VIDEO_POLL_MS)
         self._emit_state()
+
+    # ---- a song ("play X": client/music.py asks, through main.py) -----------------------------
+    def song_message(self, msg: dict) -> None:
+        """{"n", "id", "title"}: plays it here, small. `song_result` says how it went as soon as YouTube
+        starts it or refuses it, at most SONG_WAIT_S later."""
+        n = msg.get("n")
+        item = self.video_item(f"https://www.youtube.com/watch?v={msg.get('id')}", str(msg.get("title") or ""))
+        if item is None or not video_player.VIDEO_IN_PANE or not self.player.available():
+            self.song_result.emit({"n": n, "status": "failed"})
+            return
+        self.play_video({**item, "song": True})
+        self._song_wait = (n, time.monotonic() + SONG_WAIT_S)
+        self._vtimer.start(50)
+
+    def _end_song_wait(self, status: str) -> None:
+        if self._song_wait is None:
+            return
+        n, self._song_wait = self._song_wait[0], None
+        if self._held:
+            self.player.pause()  # an ad may be on: it waits for Ombri too
+        self._vtimer.setInterval(VIDEO_POLL_MS)
+        self.song_result.emit({"n": n, "status": status})
+
+    def _watch_song(self, snap: "video_player.Snapshot") -> None:
+        if self._song_wait is None or self.video is None or snap.video_id != self.video["id"]:
+            return
+        if snap.accepted or snap.status == "playing":
+            self._end_song_wait("ok")
+        elif snap.status == "blocked":
+            self._end_song_wait("signin" if snap.error in ("signin", "signing") else "refused")
+        elif snap.status == "error":
+            self._end_song_wait("failed")
+        elif time.monotonic() >= self._song_wait[1]:
+            self._end_song_wait("loading")
+
+    def _leave_video(self) -> None:
+        """Something else takes the pane: the video stops (YouTube's is never heard without being seen)."""
+        if self.video is None:
+            return
+        self._end_song_wait("failed")
+        self.player.close()
+        self.video = None
+        self._vtimer.stop()
+        self._send_place(None)
+        self._video_status = video_player.Snapshot()
 
     def video_command(self, msg: dict) -> bool:
         """`op`: open (the message's `video` url, else the newest card) · play ·
@@ -1469,6 +1552,8 @@ class GamePane(QWidget):
             if not seconds:
                 return False
             self.player.seek(seconds)
+        elif op in ("volume_up", "volume_down"):  # the song's own (client/music.py)
+            self.player.volume(VOLUME_STEP if op == "volume_up" else -VOLUME_STEP)
         elif op == "close":
             self.close_pane(emit=False)
         else:
@@ -1495,7 +1580,7 @@ class GamePane(QWidget):
 
     def _show_video(self) -> None:
         L = self.lang
-        self._set_caps(ui(L, "pane_video_caps"))
+        self._set_caps(ui(L, "pane_song_caps" if (self.video or {}).get("song") else "pane_video_caps"))
         _elide(self.title, (self.video or {}).get("title", ""))
         self.number.setText("")
         for b in (self.btn_prev, self.btn_next, self.nav, self.btn_pin):
@@ -1506,12 +1591,17 @@ class GamePane(QWidget):
         self._video_tick()
 
     def _video_message(self, snap: "video_player.Snapshot") -> str:
+        song = (self.video or {}).get("song") is True
         if snap.status == "blocked":
-            return ui(self.lang, "pane_video_blocked")
+            if snap.error in ("signin", "signing"):
+                return ui(self.lang, f"pane_video_{snap.error}")
+            if snap.error == "forbidden":
+                return ui(self.lang, "pane_song_blocked" if song else "pane_video_blocked")
+            return ui(self.lang, "pane_video_refused")  # its owner, or YouTube wanting an account: not known
         if snap.status == "error":
-            return ui(self.lang, "pane_video_error")
+            return ui(self.lang, "pane_song_error" if song else "pane_video_error")
         if snap.status in ("starting", "idle"):
-            return ui(self.lang, "pane_video_loading")
+            return ui(self.lang, "pane_song_loading" if song else "pane_video_loading")
         return ""
 
     def _video_tick(self) -> None:
@@ -1522,6 +1612,22 @@ class GamePane(QWidget):
         self._video_status = snap
         self.video_view.set_status(snap, self._video_message(snap))
         self._sync_video_window()
+        self._watch_song(snap)
+        signing = self.player.youtube_state() in ("signing", "closing")
+        if self._signing and not signing:  # the player closed the sign-in window: their video, now
+            self.player.open(self.video["id"], self.video.get("start") or 0, autoplay=not self._busy)
+            self._held = self._busy
+        self._signing = signing
+        if self._plays() != self._said_playing:  # it started, ended or failed by itself
+            self._emit_state()
+        if snap.status == "ended" and self.video.get("song") and not self.video.get("ending"):
+            self.video["ending"] = True
+            QTimer.singleShot(SONG_CLOSE_MS, lambda v=self.video: self._song_over(v))
+
+    def _song_over(self, video: dict) -> None:
+        if self.video is video and self._video_status.status == "ended":
+            self.close_pane()
+        video["ending"] = False
 
     def _video_rect(self) -> tuple[int, int, int, int] | None:
         """The screen part of the video view in physical screen pixels (what
@@ -1564,10 +1670,14 @@ class GamePane(QWidget):
         if mouse is not None:
             mouse(kind, fx, fy)
 
+    def _video_width(self) -> int:
+        """A song is small: it is there to be heard (and YouTube wants its player seen)."""
+        return VIDEO_MIN_W if (self.video or {}).get("song") else self._pane_size.width()
+
     def _fit_video_size(self) -> None:
         """A video keeps its own shape (16:9, or 9:16 for a Short): the pane's height follows its width."""
         geo = self.geometry()
-        size = video_pane_size(self._pane_size.width(), self._video_ratio(), self._screen_rect().size())
+        size = video_pane_size(self._video_width(), self._video_ratio(), self._screen_rect().size())
         self.setGeometry(QRect(geo.topLeft(), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
 
     def moveEvent(self, event) -> None:  # noqa: N802 - Edge's window follows the pane
@@ -1697,6 +1807,7 @@ class GamePane(QWidget):
         """The X (or "fecha"): a guide closes through its keeper (the window's
         pane closes too); pictures are forgotten, the pin with them."""
         if self.kind == "video":
+            self._end_song_wait("failed")
             self.player.close()
             self.video = None
             self._vtimer.stop()
@@ -1755,7 +1866,7 @@ class GamePane(QWidget):
         self.side = "right" if anchor.x() > screen.center().x() else "left"
         w, h = self._pane_size.width(), self._pane_size.height()
         if self.kind == "video":  # the video's shape + controls: the height follows the width
-            size = video_pane_size(w, self._video_ratio(), screen.size())
+            size = video_pane_size(self._video_width(), self._video_ratio(), screen.size())
             w, h = size.width(), size.height()
         slot = self._slot_centre(w, self.side)
         top_left = anchor - slot

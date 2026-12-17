@@ -40,9 +40,11 @@ stdin, JSON lines from the client:
   {"type": "guide", "action": ...}               # the Build pane (window AND the in-game pane, one state)
   {"type": "visual", "action": "open|index|pin|unpin|back|show|close", "items"?, "index"?, "query"?, "style"?}
                                                  # pictures in the in-game pane (client/gui/game_pane.py, 2026-11-24)
+  {"type": "song", "n", "id", "title"}           # "play X" in the pane; answered with "song_result:<json>"
   {"type": "pane", "action": "back|show|close"}  # the in-game pane itself, whatever it shows
   {"type": "chat_mods", "op": "plan|choices", "items": [{title, kind, game_version, files, size, needs_loader}]}
   {"type": "mods_state", "state": "installing|done|failed|cancelled", "text"?}  # client/mod_install.py
+  {"type": "agent_card", "card": {task_id, phase, steps, result, buttons, ...}}  # client/agent_session.py
   {"type": "chat_skin", "name": str, "preview": base64 PNG, "model": "classic|slim"}  # client/skin_save.py
   {"type": "skin_state", "state": "saved|looking|offer|launcher_open|waiting|added|skipped|steps|result_failed|failed",
    "text": str, "path"?: str, "buttons"?: [add, skip]}   # client/skin_install.py
@@ -55,7 +57,7 @@ diagnostic print goes to stderr, i.e. output/overlay.log):
           | "notes_list" | "notes_delete:<id>" | "recap_save:<id>" | "game_set:<name>" | "games_list"
           | "chat_send:{text, remember}" | "chat_mic" | "chat_confirm:yes|no"
           | "guide_state:<id>:<layer>[:list]" | "guide_open:<id>" | "guide_list:<game>"
-          | "pane_state:<json>" | "pane_hidden:fullscreen" | "mods_install:<i>" | "mods_cancel" | "skin_save" | "rate:<turn_id>:<-1|0|1>"}
+          | "pane_state:<json>" | "pane_hidden:fullscreen" | "mods_install:<i>" | "mods_cancel" | "agent:<action>:<task_id>" | "skin_save" | "rate:<turn_id>:<-1|0|1>"}
 ("settings" is no longer sent: since 2026-11-21 the settings are a panel of
 the main window; main.py still answers it for an older UI build.)
 Exits on stdin EOF, i.e. whenever the client exits.
@@ -418,6 +420,7 @@ class Ui:
         self.window.chat_mic_requested.connect(lambda: _send("chat_mic"))
         self.window.chat_confirm_answered.connect(lambda yes: _send("chat_confirm:" + ("yes" if yes else "no")))
         self.window.chat.mods_answered.connect(_send)  # "mods_install:<i>" / "mods_cancel"
+        self.window.chat.agent_answered.connect(_send)  # "agent:<yes|only_mods|no|cancel|undo>:<task_id>"
         self.window.chat.skin_save_requested.connect(lambda: _send("skin_save"))
         self.window.chat.skin_add_requested.connect(lambda: _send("skin_add"))
         self.window.chat.skin_skip_requested.connect(lambda: _send("skin_skip"))
@@ -456,6 +459,8 @@ class Ui:
         self.pane.hidden_by_fullscreen.connect(lambda: _send("pane_hidden:fullscreen"))
         # a YouTube card's "No painel" plays it in the pane (client/video_player.py, owner 2026-12-03)
         self.window.chat.video_to_pane.connect(self._video_to_pane)
+        self.pane.song_result.connect(lambda r: _send("song_result:" + json.dumps(r, separators=(",", ":"))))
+        self.window.settings.set_youtube(self.pane.player)  # Settings > Connections > YouTube
         self.pane.video_note.connect(lambda text: self.tray.showMessage("Ombri", text, indicator.app_icon(), 4000))
         self.overlay.click_through_changed.connect(self.pane.set_click_through)
         # never silent: with it on nothing of Ombri's takes a click (the owner, 2026-12-02)
@@ -711,6 +716,9 @@ class Ui:
         elif kind == "remind":
             if msg.get("text"):
                 self._tray_message(str(msg["text"]), 10000)
+        elif kind == "agent_card":
+            if isinstance(msg.get("card"), dict):
+                self.window.chat.agent_card(msg["card"])
         elif kind == "mods_state":
             state, text = str(msg.get("state") or ""), str(msg.get("text") or "")
             self.window.chat.mods_state(state, text)
@@ -728,6 +736,8 @@ class Ui:
             self.pane.guide_assets(msg)
         elif kind == "visual":
             self.pane.visual_message(msg)
+        elif kind == "song":
+            self.pane.song_message(msg)
         elif kind == "pane":
             action = str(msg.get("action") or "")
             if action == "back":
@@ -757,6 +767,11 @@ class Ui:
         elif kind == "survey":
             self.notice.pop(ui(L, "survey_title"), ui(L, "survey_body"), ui(L, "survey_yes"), ui(L, "survey_no"),
                             on_yes=lambda: _send("survey_open"), on_no=lambda: _send("survey_later"))
+        elif kind == "share_questions":
+            # Unticked until "Sim" (LGPD consent, owner 2026-12-07); timing out answers nothing.
+            self.notice.pop(ui(L, "share_title"), ui(L, "share_body"), ui(L, "share_yes"), ui(L, "share_no"),
+                            on_yes=lambda: _send("share_questions_yes"), on_no=lambda: _send("share_questions_no"),
+                            seconds=60)
         elif kind == "recap" and (msg or {}).get("text") and (msg or {}).get("offer_id"):
             # The end-of-session card (owner, 2026-11-12): only "Sim, salva"
             # saves; "Não salva" or letting it go away saves nothing.

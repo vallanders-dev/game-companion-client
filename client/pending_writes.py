@@ -1,11 +1,14 @@
 """client/pending_writes.py - a kept yes that waits for the Minecraft Launcher
 to close, written down so closing Ombri doesn't drop it (owner, 2026-12-03).
 
-Two kinds, one job each (the newest yes wins):
+Three kinds, one job each (the newest yes wins):
   * "skin"   - the skin to put in the launcher's skin library (the 64x64 PNG
                as base64, its name, model and the launcher's thumbnail);
   * "fabric" - the Fabric profile to add to launcher_profiles.json (the game
                folder and the Minecraft version), after the mods went in.
+  * "mods_update" - "atualiza meus mods" said with the game open: the game folder
+               and the update plan; the files wait in mods/.ombri-update and are
+               swapped in when the GAME closes (client/main._mods_update_keep).
 
 The file sits next to the settings, on this PC only. It holds no tester id
 and no question: only what the write needs. `at` is when the yes was given
@@ -20,7 +23,7 @@ import time
 from pathlib import Path
 
 FILE_NAME = "pending_writes.json"
-KINDS = ("skin", "fabric")
+KINDS = ("skin", "fabric", "mods_update")
 MAX_BYTES = 256 * 1024  # a skin is a few KB; anything bigger is not ours
 
 

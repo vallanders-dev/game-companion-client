@@ -49,6 +49,8 @@ FOLDERS = ("mods", "shaderpacks", "resourcepacks")
 OLD_DIR = ".ombri-antigos"
 MAX_FILE_BYTES = 200 * 1024 * 1024
 MAX_FILES = 12
+MAX_UPDATE_FILES = 60       # one "atualiza meus mods" plan (server/mod_install.MAX_UPDATE_FILES)
+STAGE_DIR = ".ombri-update"  # mods/.ombri-update: an update downloaded while the game runs, swapped in when it closes
 TIMEOUT_S = 20
 CHUNK = 256 * 1024
 EXISTING_MAX = 400          # files hashed per folder to find older copies (a huge mods folder: the rest by name)
@@ -67,7 +69,7 @@ def check_plan(plan) -> list[dict]:
     if not isinstance(plan, dict):
         raise InstallError("plan")
     files = plan.get("files")
-    if not isinstance(files, list) or len(files) > MAX_FILES:
+    if not isinstance(files, list) or len(files) > (MAX_UPDATE_FILES if plan.get("update") is True else MAX_FILES):
         raise InstallError("files")
     clean = []
     for f in files:
@@ -86,6 +88,8 @@ def check_plan(plan) -> list[dict]:
         clean.append({"url": url, "filename": name, "sha512": sha512, "size": size, "folder": folder,
                       "project_id": str(f.get("project_id") or "")[:20], "title": str(f.get("title") or name)[:80],
                       "dependency": bool(f.get("dependency"))})
+    if plan.get("update") is True and any(f["folder"] != "mods" for f in clean):
+        raise InstallError("update folder")
     game_version = str(plan.get("game_version") or "")
     if plan.get("needs_loader") is not None and (plan.get("needs_loader") != "fabric"
                                                  or not _VERSION_RE.match(game_version)):
@@ -143,11 +147,18 @@ def download(url: str, to: Path, size: int, sha512: str) -> None:
 # ---------------------------------------------------------------- what is there already
 
 def _sha512_of(path: Path) -> str:
-    h = hashlib.sha512()
+    return _hashes_of(path)[0]
+
+
+def _hashes_of(path: Path) -> tuple[str, str]:
+    """(SHA-512, SHA-1) in one read: the first finds the project, the second goes to the server
+    for "atualiza meus mods" (Modrinth's update lookup takes either; SHA-1 is the shorter)."""
+    h, h1 = hashlib.sha512(), hashlib.sha1()  # noqa: S324 - an id Modrinth knows the file by, not security
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(CHUNK), b""):
             h.update(chunk)
-    return h.hexdigest()
+            h1.update(chunk)
+    return h.hexdigest(), h1.hexdigest()
 
 
 def existing(folder: Path, api=http_json) -> dict[str, dict]:
@@ -191,10 +202,12 @@ class InstalledIndex:
         self._api = api or http_json
         self._lock = threading.Lock()
         self._busy = threading.Lock()
-        self._hashes: dict[tuple, str] = {}   # (path, size, mtime) -> sha512
+        self._hashes: dict[tuple, tuple[str, str]] = {}   # (path, size, mtime) -> (sha512, sha1)
         self._known: dict[str, str] = {}      # sha512 -> project id ("" = not on Modrinth)
         self._sig: tuple | None = None
         self._ids: list[str] = []
+        self._mod_sha1: list[str] = []        # the .jar files in mods/, for "atualiza meus mods"
+        self._sha_sig: tuple | None = None    # what `_mod_sha1` was read from (known even with Modrinth down)
 
     @staticmethod
     def _files(root: Path) -> list[tuple]:
@@ -215,21 +228,29 @@ class InstalledIndex:
                         out.append((str(path), st.st_size, st.st_mtime_ns))
         return out
 
-    def _refresh(self, root: Path, files: list[tuple]) -> None:
+    def _refresh(self, root: Path, files: list[tuple], ask_modrinth: bool = True) -> None:
         with self._busy:
             sig = (str(root), tuple(files))
-            if sig == self._sig:
+            if sig == (self._sig if ask_modrinth else self._sha_sig):
                 return
             hashes = []
+            mod_sha1 = []
+            mods_dir = str(root / "mods")
             for key in files:
-                h = self._hashes.get(key)
-                if h is None:
+                both = self._hashes.get(key)
+                if both is None:
                     try:
-                        h = _sha512_of(Path(key[0]))
+                        both = _hashes_of(Path(key[0]))
                     except OSError:
                         continue
-                    self._hashes[key] = h
-                hashes.append(h)
+                    self._hashes[key] = both
+                hashes.append(both[0])
+                if str(Path(key[0]).parent) == mods_dir and key[0].lower().endswith(".jar"):
+                    mod_sha1.append(both[1])
+            with self._lock:
+                self._sha_sig, self._mod_sha1 = sig, mod_sha1
+            if not ask_modrinth:
+                return
             unknown = [h for h in hashes if h not in self._known]
             if unknown:
                 found = self._api(API + "/version_files", {"hashes": unknown, "algorithm": "sha512"})
@@ -256,6 +277,33 @@ class InstalledIndex:
         with self._lock:
             return list(self._ids) if sig == self._sig else []
 
+    def mod_hashes(self, game_dir: str | Path | None) -> list[str]:
+        """The SHA-1 of each .jar in mods/, as read by the last `ids()` or `warm()` - only
+        while it still matches the folder; [] when unknown."""
+        if not game_dir:
+            return []
+        root = Path(game_dir)
+        sig = (str(root), tuple(self._files(root)))
+        with self._lock:
+            return list(self._mod_sha1) if sig == self._sha_sig else []
+
+    def warm(self, game_dir: str | Path | None) -> None:
+        """Hash the folders now, asking nobody (client/last_played.py's thread, with the game closed)."""
+        if game_dir:
+            root = Path(game_dir)
+            self._refresh(root, self._files(root), ask_modrinth=False)
+
+    def peek(self, game_dir: str | Path | None) -> tuple[list[str], list[str], bool]:
+        """(project ids, mods' SHA-1s, the folder was read as it is now) with no hashing, no waiting and
+        no request: what a question asked with the game closed carries."""
+        if not game_dir or not Path(game_dir).is_dir():
+            return [], [], False
+        root = Path(game_dir)
+        sig = (str(root), tuple(self._files(root)))
+        with self._lock:
+            read = sig == self._sha_sig
+            return (list(self._ids) if sig == self._sig else [], list(self._mod_sha1) if read else [], read)
+
     def _safe_refresh(self, root: Path, files: list[tuple]) -> None:
         try:
             self._refresh(root, files)
@@ -274,7 +322,11 @@ class Result:
     failed: list[tuple[str, str]] = field(default_factory=list)  # (title, reason: "in_use" | "download" | "disk")
     fabric: str | None = None      # the Fabric profile id written (official launcher)
     fabric_steps: bool = False     # Fabric needed, another launcher: the player adds it there
+    fabric_tl: str | None = None   # TLauncher: the Fabric version written into versions/ (pick it in the list)
     fabric_wait: bool = False      # official launcher open: the profile waits for it to close (main.py)
+    mods_changed: bool = False     # a .jar went into mods/: the game loads it only at start (a restart)
+    update: bool = False           # an "atualiza meus mods" plan: the game is closed now, the next start loads them
+    added: list[str] = field(default_factory=list)  # titles: a library a new version needs, new in the folder (update)
     kind: str = ""
     title: str = ""
     game_version: str = ""
@@ -311,7 +363,7 @@ def install(plan: dict, game_dir: str | Path, launcher: str | None, *, api=http_
     if not root.is_dir():
         raise InstallError("folder")
     res = Result(kind=str(plan.get("kind") or ""), title=str(plan.get("title") or "")[:80],
-                 game_version=str(plan.get("game_version") or ""))
+                 game_version=str(plan.get("game_version") or ""), update=plan.get("update") is True)
     there: dict[str, dict[str, dict]] = {}
     for f in files:
         folder = root / f["folder"]
@@ -347,7 +399,10 @@ def install(plan: dict, game_dir: str | Path, launcher: str | None, *, api=http_
                 res.moved.append(_move_aside(final))
             os.replace(part, final)
             have[final.name] = {"path": final, "sha512": f["sha512"], "project_id": f["project_id"]}
-            (res.reinstalled if reinstall and not f["dependency"] else res.written).append(f["title"])
+            (res.reinstalled if reinstall and not f["dependency"] else res.added if res.update and f["dependency"]
+             else res.written).append(f["title"])
+            if f["folder"] == "mods":
+                res.mods_changed = True
         except PermissionError:
             res.failed.append((f["title"], "in_use"))  # Windows: the running game holds the old jar
         except OSError:
@@ -367,15 +422,98 @@ def install(plan: dict, game_dir: str | Path, launcher: str | None, *, api=http_
             except Exception:  # noqa: BLE001 - the files are in; the steps say how to add Fabric
                 res.fabric_steps = True
                 res.failed.append(("Fabric", "fabric"))
+        elif launcher == "tlauncher" and _VERSION_RE.match(res.game_version) and \
+                (root / "versions" / res.game_version / f"{res.game_version}.json").is_file():
+            # TLauncher lists every version in <game folder>/versions (Forge's and Fabric's installers
+            # write there too): the Fabric version goes in, the player picks it - only when that folder
+            # is the one TLauncher uses, i.e. it holds the game's own version
+            try:
+                res.fabric_tl = setup_fabric(root, res.game_version, api, add_profile=False)
+            except Exception:  # noqa: BLE001 - the files are in; the steps say how to add Fabric
+                res.fabric_steps = True
+                res.failed.append(("Fabric", "fabric"))
         else:
             res.fabric_steps = True
     return res
 
 
-def setup_fabric(root: Path, game_version: str, api=http_json) -> str:
+# ---------------------------------------------------------------- an update while the game runs
+
+def stage(plan: dict, game_dir: str | Path, *, fetch=download) -> list[str]:
+    """"atualiza meus mods" with the game open (Windows won't let a loaded .jar move): every
+    file of the plan downloaded now, each checked against its SHA-512 and size, into
+    mods/.ombri-update/ (the game never reads a subfolder of mods/). Nothing in mods/ itself
+    changes until `install(plan, ..., fetch=from_stage(...))` once the game is closed.
+    Returns the titles that failed to download (the rest are staged)."""
+    files = check_plan(plan)
+    if plan.get("update") is not True:
+        raise InstallError("not an update")
+    root = Path(game_dir)
+    if not (root / "mods").is_dir():
+        raise InstallError("folder")
+    staging = root / "mods" / STAGE_DIR
+    staging.mkdir(exist_ok=True)
+    failed = []
+    for f in files:
+        target = staging / f["filename"]
+        if target.is_file() and target.stat().st_size == f["size"] and _sha512_of(target) == f["sha512"]:
+            continue  # staged already (a resumed wait)
+        part = staging / f".{f['filename']}.ombri-part"
+        try:
+            fetch(f["url"], part, f["size"], f["sha512"])
+            os.replace(part, target)
+        except Exception:  # noqa: BLE001 - one file failing leaves the others
+            failed.append(f["title"])
+    return failed
+
+
+def from_stage(game_dir: str | Path, fallback=download):
+    """The `fetch` for install() once the game is closed: the staged copy, checked again
+    against its SHA-512 and size (it sat on disk meanwhile), else a fresh download."""
+    staging = Path(game_dir) / "mods" / STAGE_DIR
+
+    def fetch(url: str, to: Path, size: int, sha512: str) -> None:
+        # install() downloads into "<folder>/.<file name>.ombri-part": the staged copy has that file name
+        name = to.name[1:].removesuffix(".ombri-part") if to.name.startswith(".") else to.name
+        staged = staging / name
+        try:
+            ok = staged.is_file() and staged.stat().st_size == size and _sha512_of(staged) == sha512
+        except OSError:
+            ok = False
+        if ok:
+            os.replace(staged, to)
+            return
+        fallback(url, to, size, sha512)  # not staged (a failed download, or a cleared folder)
+
+    return fetch
+
+
+def clear_stage(game_dir: str | Path, plan: dict) -> None:
+    """Remove what `stage()` left for `plan` (only those file names, never anything else),
+    then the folder if it is empty."""
+    staging = Path(game_dir) / "mods" / STAGE_DIR
+    if not staging.is_dir():
+        return
+    names = {str(f.get("filename") or "") for f in plan.get("files") or [] if isinstance(f, dict)}
+    for name in names:
+        if not name or not _FILENAME_RE.match(name):
+            continue
+        for leftover in (staging / name, staging / f".{name}.ombri-part"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+    try:
+        staging.rmdir()
+    except OSError:
+        pass  # not empty: something that isn't ours stays
+
+
+def setup_fabric(root: Path, game_version: str, api=http_json, add_profile: bool = True) -> str:
     """Fabric for `game_version` in the official launcher at `root`
     (.minecraft): versions/<id>/<id>.json from Fabric's meta, and a profile
-    in launcher_profiles.json. Returns the profile's version id."""
+    in launcher_profiles.json (`add_profile=False`: the version folder only, for
+    TLauncher, which lists versions/ itself). Returns the version id."""
     if not _VERSION_RE.match(game_version):
         raise InstallError("version")
     loaders = api(f"{FABRIC_META}/versions/loader/{game_version}")
@@ -397,6 +535,8 @@ def setup_fabric(root: Path, game_version: str, api=http_json) -> str:
     jar = vdir / f"{version_id}.jar"
     if not jar.exists():
         jar.write_bytes(b"")  # what Fabric's installer leaves too: the launcher expects the file
+    if not add_profile:
+        return version_id
     profiles_path = root / "launcher_profiles.json"
     data = json.loads(profiles_path.read_text(encoding="utf-8"))
     profiles = data.setdefault("profiles", {})
@@ -424,7 +564,9 @@ def summary(res: Result, language: str) -> str:
     if res.reinstalled:
         parts.append(t["reinstalled"].format(names=", ".join(res.reinstalled)))
     if res.written:
-        parts.append(t["written"].format(names=", ".join(res.written)))
+        parts.append(t["updated" if res.update else "written"].format(names=", ".join(res.written)))
+    if res.added:
+        parts.append(t["update_added"].format(names=", ".join(res.added)))
     if res.already:
         parts.append(t["already"].format(names=", ".join(res.already)))
     if res.moved:
@@ -435,29 +577,44 @@ def summary(res: Result, language: str) -> str:
         parts.append(t["in_use"].format(names=", ".join(in_use)))
     if other:
         parts.append(t["failed"].format(names=", ".join(other)))
-    if res.written or res.already or res.reinstalled:
+    if res.written or res.already or res.reinstalled or res.added:
         if res.fabric:
             parts.append(t["steps_fabric_official"].format(mc=res.game_version))
+        elif res.fabric_tl:
+            parts.append(t["steps_fabric_tlauncher"].format(version=res.fabric_tl))
         elif res.fabric_wait:
             parts.append(t["fabric_wait"].format(mc=res.game_version))
         elif res.fabric_steps:
             parts.append(t["steps_fabric_other"].format(mc=res.game_version))
-        elif res.kind == "resourcepack":
-            parts.append(t["steps_pack"])
-        else:
+        elif res.update and res.mods_changed and not in_use:
+            parts.append(t["update_next"])  # swapped with the game closed: the next start loads them
+        elif res.mods_changed or res.kind not in ("resourcepack", "shader"):
             parts.append(t["steps_restart"])
+        # a shader or a pack alone needs no restart: the game reads those folders when their screen opens
+        # (owner, 2026-12-13: "close the game" was said for a shader with Iris already there)
+        restart = bool(res.mods_changed or res.fabric or res.fabric_tl or res.fabric_wait or res.fabric_steps)
+        if res.kind == "resourcepack":
+            parts.append(t["steps_pack_after"] if restart else t["steps_pack"])
         if res.kind == "shader":
-            parts.append(t["steps_shader"])
+            parts.append(t["steps_shader"] if restart else t["steps_shader_now"])
     return " ".join(parts)
 
 
 TEXTS = {
     "pt": {
+        "updated": "Atualizei: {names}.",
+        "update_added": "Também instalei {names}, que a versão nova precisa.",
+        "update_next": "Na próxima vez que você abrir o jogo, já estão valendo.",
+        "staged": "Baixei e conferi {n} arquivo(s). Troco os mods assim que você fechar o Minecraft; pode continuar jogando.",
+        "staged_failed": "Não consegui baixar {names}; esses ficam como estão.",
+        "update_expired": "O jogo ficou aberto e eu não troquei os mods; não mexi em nada. Me pede de novo depois de fechar o jogo.",
+        "update_resumed": "Lembrete: quando você fechar o Minecraft, eu troco os mods que baixei.",
         "written": "Instalei: {names}.",
         "reinstalled": "Reinstalei: {names} (uma cópia nova, conferida).",
         "already": "Já estava aí: {names}.",
         "moved": "Movi {n} versão(ões) antiga(s) pra pasta {folder}, nada foi apagado.",
         "in_use": "Não consegui trocar {names} com o jogo aberto: fecha o jogo e me pede de novo.",
+        "changed": "Você abriu outro Minecraft depois desse plano, então não mexi em nada. Me pede de novo.",
         "failed": "Não consegui baixar {names}; tenta de novo daqui a pouco.",
         "steps_fabric_official": "Agora fecha o jogo, abre o launcher e escolhe o perfil \"Fabric {mc}\" antes de clicar em Jogar.",
         "fabric_wait": "Falta o perfil do Fabric no launcher, e com o launcher aberto ele escreveria por cima: coloco assim que você fechar o launcher do Minecraft. Depois é só abrir o launcher e escolher \"Fabric {mc}\" antes de Jogar.",
@@ -465,17 +622,28 @@ TEXTS = {
         "fabric_wait_failed": "Não consegui colocar o perfil do Fabric no launcher; deixei o launcher como estava. Os mods já estão na pasta: me pede de novo com o launcher fechado.",
         "fabric_remind": "Lembrete: fecha o launcher do Minecraft e eu coloco o perfil \"Fabric {mc}\" pros seus mods.",
         "fabric_wait_expired": "O launcher ficou aberto e eu não coloquei o perfil do Fabric. Os mods já estão na pasta: me pede de novo com o launcher fechado.",
+        "steps_fabric_tlauncher": "Coloquei o Fabric no TLauncher: fecha o jogo, escolhe \"{version}\" na lista de versões do TLauncher e entra no jogo.",
         "steps_fabric_other": "Falta o Fabric: na tela dessa instância no seu launcher, adiciona o Fabric Loader pro Minecraft {mc} e abre o jogo de novo.",
         "steps_restart": "Fecha o jogo e abre de novo pelo mesmo perfil pra carregar.",
         "steps_pack": "No jogo: Opções, Pacotes de recursos, passa ele pra direita e clica em Concluído.",
         "steps_shader": "Depois, no jogo: Opções, Gráficos, Pacote de sombreadores, e escolhe o shader.",
+        "steps_shader_now": "Não precisa reiniciar: no jogo, Opções, Gráficos, Pacote de sombreadores, e escolhe o shader.",
+        "steps_pack_after": "Depois, no jogo: Opções, Pacotes de recursos, passa ele pra direita e clica em Concluído.",
     },
     "en": {
+        "updated": "Updated: {names}.",
+        "update_added": "I also installed {names}, which the new version needs.",
+        "update_next": "They'll be in effect the next time you start the game.",
+        "staged": "I downloaded and checked {n} file(s). I'll swap the mods as soon as you close Minecraft; keep playing.",
+        "staged_failed": "I couldn't download {names}; those stay as they are.",
+        "update_expired": "The game stayed open, so I didn't swap the mods; nothing changed. Ask me again after you close the game.",
+        "update_resumed": "Reminder: when you close Minecraft, I'll swap in the mods I downloaded.",
         "written": "Installed: {names}.",
         "reinstalled": "Reinstalled: {names} (a fresh, checked copy).",
         "already": "Already there: {names}.",
         "moved": "Moved {n} older version(s) to the {folder} folder; nothing was deleted.",
         "in_use": "I couldn't replace {names} with the game open: close the game and ask me again.",
+        "changed": "You opened a different Minecraft after this plan, so I changed nothing. Ask me again.",
         "failed": "I couldn't download {names}; try again in a bit.",
         "steps_fabric_official": "Now close the game, open the launcher and pick the \"Fabric {mc}\" profile before you click Play.",
         "fabric_wait": "The launcher still needs a Fabric profile, and with the launcher open it would write over it: I'll add it as soon as you close the Minecraft Launcher. Then open the launcher and pick \"Fabric {mc}\" before you click Play.",
@@ -483,17 +651,28 @@ TEXTS = {
         "fabric_wait_failed": "I couldn't add the Fabric profile to the launcher; I left the launcher as it was. The mods are already in the folder: ask me again with the launcher closed.",
         "fabric_remind": "Reminder: close the Minecraft Launcher and I'll add the \"Fabric {mc}\" profile for your mods.",
         "fabric_wait_expired": "The launcher stayed open, so I didn't add the Fabric profile. The mods are already in the folder: ask me again with the launcher closed.",
+        "steps_fabric_tlauncher": "I added Fabric to TLauncher: close the game, pick \"{version}\" in TLauncher's version list and start the game.",
         "steps_fabric_other": "Fabric is still missing: on this instance's screen in your launcher, add Fabric Loader for Minecraft {mc} and start the game again.",
         "steps_restart": "Close the game and start it again from the same profile to load it.",
         "steps_pack": "In the game: Options, Resource Packs, move it to the right and click Done.",
         "steps_shader": "Then, in the game: Options, Video Settings, Shader Packs, and pick the shader.",
+        "steps_shader_now": "No restart needed: in the game, Options, Video Settings, Shader Packs, and pick the shader.",
+        "steps_pack_after": "Then, in the game: Options, Resource Packs, move it to the right and click Done.",
     },
     "es": {
+        "updated": "Actualicé: {names}.",
+        "update_added": "También instalé {names}, que la versión nueva necesita.",
+        "update_next": "La próxima vez que abras el juego, ya estarán activos.",
+        "staged": "Descargué y verifiqué {n} archivo(s). Cambio los mods en cuanto cierres Minecraft; puedes seguir jugando.",
+        "staged_failed": "No pude descargar {names}; esos se quedan como están.",
+        "update_expired": "El juego siguió abierto y no cambié los mods; no toqué nada. Pídemelo de nuevo después de cerrar el juego.",
+        "update_resumed": "Recordatorio: cuando cierres Minecraft, cambio los mods que descargué.",
         "written": "Instalé: {names}.",
         "reinstalled": "Reinstalé: {names} (una copia nueva, verificada).",
         "already": "Ya estaba: {names}.",
         "moved": "Moví {n} versión(es) antigua(s) a la carpeta {folder}; no se borró nada.",
         "in_use": "No pude cambiar {names} con el juego abierto: cierra el juego y pídemelo de nuevo.",
+        "changed": "Abriste otro Minecraft después de este plan, así que no cambié nada. Pídemelo de nuevo.",
         "failed": "No pude descargar {names}; inténtalo de nuevo en un rato.",
         "steps_fabric_official": "Ahora cierra el juego, abre el launcher y elige el perfil \"Fabric {mc}\" antes de darle a Jugar.",
         "fabric_wait": "Falta el perfil de Fabric en el launcher, y con el launcher abierto lo sobrescribiría: lo pongo en cuanto cierres el launcher de Minecraft. Después abre el launcher y elige \"Fabric {mc}\" antes de Jugar.",
@@ -501,9 +680,12 @@ TEXTS = {
         "fabric_wait_failed": "No pude poner el perfil de Fabric en el launcher; lo dejé como estaba. Los mods ya están en la carpeta: pídemelo de nuevo con el launcher cerrado.",
         "fabric_remind": "Recordatorio: cierra el launcher de Minecraft y pongo el perfil \"Fabric {mc}\" para tus mods.",
         "fabric_wait_expired": "El launcher siguió abierto y no puse el perfil de Fabric. Los mods ya están en la carpeta: pídemelo de nuevo con el launcher cerrado.",
+        "steps_fabric_tlauncher": "Puse Fabric en TLauncher: cierra el juego, elige \"{version}\" en la lista de versiones de TLauncher y entra al juego.",
         "steps_fabric_other": "Falta Fabric: en la pantalla de esta instancia en tu launcher, añade Fabric Loader para Minecraft {mc} y abre el juego de nuevo.",
         "steps_restart": "Cierra el juego y ábrelo de nuevo con el mismo perfil para cargarlo.",
         "steps_pack": "En el juego: Opciones, Paquetes de recursos, pásalo a la derecha y haz clic en Hecho (o Aceptar).",
         "steps_shader": "Después, en el juego: Opciones, Gráficos, Shader Packs, y elige el shader.",
+        "steps_shader_now": "No hace falta reiniciar: en el juego, Opciones, Gráficos, Shader Packs, y elige el shader.",
+        "steps_pack_after": "Después, en el juego: Opciones, Paquetes de recursos, pásalo a la derecha y haz clic en Hecho (o Aceptar).",
     },
 }

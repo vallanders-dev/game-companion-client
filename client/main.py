@@ -70,8 +70,8 @@ from client.capture import (
     remember_game_for_foreground,
     resolve_spoken_game,
 )
-from client import brewing_icons, build_assets, game_context, mod_install, play_history, texts, voices
-from client.config import (DEFAULT_SERVER_URL, FALLBACK_SERVER_URLS, load_client_settings, load_follow_up_seconds,
+from client import brewing_icons, build_assets, game_context, last_played, mod_install, play_history, texts, voices
+from client.config import (DEFAULT_SERVER_URL, FALLBACK_SERVER_URLS, load_client_settings, load_follow_up_seconds, load_spotify_connected,
                            load_saved_voice, load_voice_commands, save_token)
 from client.fixed_audio import (
     FillerPlayer, load_fillers, load_line, mark_answer_started, play_before_answer, play_line, wait_line_allowed,
@@ -87,6 +87,8 @@ from client.recap_trigger import RecapTrigger
 from client.chat_inbox import ChatInbox
 from client.task_notices import TaskNotices
 from client import fixed_audio, own_voice, pending_writes, skin_install, skin_save
+from client.music import MusicControl, PanePlayer, result_message as music_result
+from client.proc import NO_WINDOW, own_python_flags
 from client.speech import AudioOut
 from client.launcher import install_launcher, relaunch_as_ombri, windowed_python
 from client.updater import check_for_update
@@ -117,6 +119,8 @@ _NOTICES = TaskNotices(hold=_PAUSED.is_set)
 # game is usually in front, and opening the main window took its focus.
 _RELAUNCHED = False
 _SESSION: "ServerSession | None" = None
+# The level-3 agent task (client/agent_session.py, W4): its card, voice and PC calls. None until connected.
+_AGENT = None
 # A game picked from the list or typed in the window (owner, 2026-11-12): set by
 # the UI's "game_set:<name>" command, taken by the main loop at its next poll.
 _PICKED_GAME: dict = {"name": None}
@@ -139,7 +143,8 @@ _PANE: dict = {}
 # player's clear yes - a spoken "sim" the server confirmed, or the card's button.
 # Nothing is written before that (principle 3); it lapses after MODS_PENDING_S.
 _INSTALLED = mod_install.InstalledIndex()
-_MODS: dict = {"op": None, "items": [], "at": 0.0, "game_dir": None, "launcher": None, "busy": False}
+_MODS: dict = {"op": None, "items": [], "at": 0.0, "game_dir": None, "launcher": None, "target": None,
+               "busy": False}
 _MODS_LOCK = threading.Lock()
 MODS_PENDING_S = 600.0
 # The skin Ombri drew last (server/skins.py): what "Salvar" writes. Memory only.
@@ -154,13 +159,18 @@ REMIND_AGAIN_S = 20 * 60.0  # out of the game, the launcher still open: one more
 REMIND_MAX = 3              # reminders per kept yes, all told (owner, 2026-12-03: the player may forget)
 SKIN_LOOK_S = 0.9  # "Procurando seu Minecraft…" stays this long: its own step, then the offer
 SKIN_ACTIVE_S = 3 * 3600.0
-PANE_STATE_KEYS = ("open", "kind", "folded", "index", "count", "pinned", "title", "query", "style", "guide")
+# every key game_pane.state() sends: one left out never reaches the server (2026-12-09: "videos" was
+# missing, so the server always heard "this pane plays no videos" and every video went to the chat)
+PANE_STATE_KEYS = ("open", "kind", "folded", "index", "count", "pinned", "title", "query", "style", "guide",
+                   "folded_kind", "playing", "videos", "video_card", "song", "songs")
 
 
 def _set_voice(key: str) -> None:
     global _voice
     _voice = voices.get(key).key
     texts.set_language(voices.get(_voice).language)
+    if _AGENT is not None:
+        _AGENT.lang = voices.get(_voice).language
     # The mic's start cue is this voice saying "Yes?" (the beep if not baked).
     from client.listen import set_start_cue
     from client.speech import TTS_PCM_RATE
@@ -900,6 +910,28 @@ def _visual_field() -> dict | None:
     return {k: _PANE[k] for k in PANE_STATE_KEYS if k in _PANE}
 
 
+_MODS_ASKED: dict = {"target": None}  # the Minecraft the last question was about (stays on this PC)
+
+
+def _minecraft_runs() -> bool:
+    """The last Minecraft window Ombri matched still has its process. Memory and one Windows call."""
+    proc = capture.last_game_process()
+    return bool(proc) and proc[0] == game_context.MINECRAFT and game_context.process_alive(proc[1])
+
+
+def _minecraft_target() -> last_played.LastPlayed:
+    """The Minecraft Java a mods request is about: the running one, else the last one played."""
+    if not _minecraft_runs():
+        return last_played.get()
+    game_dir, kind = game_context.java_install_target()
+    front = game_context.minecraft_front()
+    read = game_context.java_last_read()
+    same = bool(game_dir) and read["game_dir"] == game_dir
+    return last_played.LastPlayed("ok" if game_dir else "unsure", read["version"] if same else None,
+                                  read["loader"] if same else None, game_dir,
+                                  front if kind == "other" and front == "tlauncher" else kind)
+
+
 def _mods_field() -> dict:
     """`turn_start.mods` for session.ask(): what the chat shows (a plan or
     choices waiting) and which launcher started the game. net.py sends it
@@ -911,11 +943,29 @@ def _mods_field() -> dict:
         pending = _MODS["op"] if _MODS["op"] in ("plan", "choices") and not _MODS["busy"] else None
         titles = [str(i.get("title") or "") for i in _MODS["items"]] if pending == "choices" else []
         reinstall = pending == "plan" and bool(_MODS["items"]) and _MODS["items"][0].get("reinstall") is True
-    game_dir, launcher = game_context.java_install_target()
+        updating = pending == "plan" and bool(_MODS["items"]) and _MODS["items"][0].get("update") is True
+    target = _minecraft_target()
+    _MODS_ASKED["target"] = target  # the plan this question brings back is made for this one
+    game_dir, launcher = target.game_dir, target.launcher
+    if launcher is not None and launcher != "official":
+        launcher = "other"
+    if not _minecraft_runs():
+        # the game is closed: what was played last, marked as not running (client/last_played.py)
+        installed, hashes, read = _INSTALLED.peek(game_dir)
+        if game_dir and not read:  # changed since the last look: ready for the next question
+            threading.Thread(target=_INSTALLED.warm, args=(game_dir,), name="mods-read", daemon=True).start()
+        front = game_context.minecraft_front() or ("lunar" if target.launcher == "lunar" else None)
+        return {"pending": pending, "choices": titles, "launcher": launcher, "installed": installed,
+                "reinstall": reinstall, "mod_hashes": hashes, "update": True, "updating": updating,
+                "front": front, "closed": last_played.field(target, read)}
     # what is installed already (Modrinth project ids, only when they match the folders now):
     # "instala o Sodium" again hears "já está instalado" (owner, 2026-12-04)
-    return {"pending": pending, "choices": titles, "launcher": launcher, "installed": _INSTALLED.ids(game_dir),
-            "reinstall": reinstall}
+    installed = _INSTALLED.ids(game_dir)
+    # "atualiza meus mods" (2026-12-13): the SHA-1 of each .jar in mods/ (no names, no paths), and
+    # that this app can carry out an update plan ("update")
+    return {"pending": pending, "choices": titles, "launcher": launcher, "installed": installed,
+            "reinstall": reinstall, "mod_hashes": _INSTALLED.mod_hashes(game_dir), "update": True,
+            "updating": updating, "front": game_context.minecraft_front()}
 
 
 def _skin_field() -> dict:
@@ -1066,7 +1116,7 @@ def _launcher_watch(remind, clock=time.monotonic):
 
 
 def _wait_for_launcher(kind: str, job: dict, act, on_end, at: float | None = None, remind=None,
-                       remind_now: bool = False) -> None:
+                       remind_now: bool = False, running=None) -> None:
     """Keep `job` (written to disk first) and call `act()` the moment the
     Minecraft Launcher is closed (skin_install.WaitForLauncher); `on_end(outcome)`
     after, with "done", "cancelled" or "expired". `at`: when the yes was given
@@ -1080,8 +1130,9 @@ def _wait_for_launcher(kind: str, job: dict, act, on_end, at: float | None = Non
     except OSError as exc:
         telemetry(f"  [{kind}] não guardei a espera: {type(exc).__name__}")  # still kept while Ombri runs
     left = max(0.0, skin_install.WAIT_MAX_S - (time.time() - at))
-    watch = _launcher_watch(remind or (lambda: None))
-    if remind is not None and remind_now and skin_install.launcher_running():  # closed: done at once, no nudge
+    # `running`: what to wait out instead of the launcher (an update waits for the GAME to close)
+    watch = running or _launcher_watch(remind or (lambda: None))
+    if running is None and remind is not None and remind_now and skin_install.launcher_running():  # closed: done at once, no nudge
         watch.state["told"] += 1
         remind()
     w = skin_install.WaitForLauncher(act, running=watch, max_wait=left)
@@ -1148,6 +1199,20 @@ def _resume_pending_writes() -> None:
         else:
             telemetry("  [mods] espera do Fabric retomada")
             _fabric_keep(str(fab.get("root") or ""), str(fab.get("game_version") or ""), lang, at=float(fab["at"]))
+    upd = jobs.get("mods_update")
+    if upd is not None:
+        mt = mod_install.TEXTS.get(lang) or mod_install.TEXTS["pt"]
+        root, plan = str(upd.get("root") or ""), upd.get("plan")
+        if not root or not isinstance(plan, dict) or pending_writes.age(upd) >= skin_install.WAIT_MAX_S:
+            pending_writes.drop(_pending_dir(), "mods_update")
+            if root and isinstance(plan, dict):
+                mod_install.clear_stage(root, plan)
+                _UI.mods_state("failed", mt["update_expired"])
+        else:
+            telemetry("  [mods] espera da atualização retomada")
+            if skin_install.minecraft_game_open():
+                _UI.remind(mt["update_resumed"])
+            _mods_update_keep(root, plan, lang, at=float(upd["at"]))
 
 
 def _skin_add() -> None:
@@ -1235,9 +1300,13 @@ def _apply_mods_message(body: dict) -> None:
     op = body.get("op")
     items = [i for i in body.get("items") or [] if isinstance(i, dict)]
     if op in ("plan", "choices") and items:
-        game_dir, launcher = game_context.java_install_target()
+        # the folder the question was about, not one read again now ("tlauncher": Fabric goes into
+        # its versions/ list, client/mod_install.install)
+        target = _MODS_ASKED["target"] or _minecraft_target()
+        launcher = target.launcher if target.launcher in (None, "official", "tlauncher") else "other"
         with _MODS_LOCK:
-            _MODS.update(op=op, items=items[:3], at=time.monotonic(), game_dir=game_dir, launcher=launcher)
+            _MODS.update(op=op, items=items[:3], at=time.monotonic(), game_dir=target.game_dir, launcher=launcher,
+                         target=target)
         telemetry(f"  [mods] {op} · " + " | ".join(f"{i.get('title')} ({len(i.get('files') or [])})" for i in items))
         _UI.chat_mods(op, items[:3])
     elif op == "install":
@@ -1254,6 +1323,20 @@ def _mods_cancel() -> None:
     _UI.mods_state("cancelled")
 
 
+def _minecraft_changed(target) -> bool:
+    """The plan's Minecraft (folder, version, loader) is no longer the one played. Reads the files again:
+    only on the install's own thread."""
+    if target is None or target.state != "ok" or not target.version:
+        return False  # planned for a running game whose version came from its window: the folder was fixed then
+    if _minecraft_runs():
+        now = _minecraft_target()
+        if now.state != "ok" or not now.version:
+            return False
+    else:
+        now = last_played.refresh()
+    return not target.same_install(now)
+
+
 def _mods_install(index) -> None:
     """The yes: install the shown plan number `index` on its own thread."""
     with _MODS_LOCK:
@@ -1263,7 +1346,7 @@ def _mods_install(index) -> None:
             plan = _MODS["items"][int(index or 0)]
         except (TypeError, ValueError, IndexError):
             return
-        game_dir, launcher = _MODS["game_dir"], _MODS["launcher"]
+        game_dir, launcher, target = _MODS["game_dir"], _MODS["launcher"], _MODS["target"]
         _MODS.update(busy=True)
     lang = voices.get(_voice).language
     _UI.mods_state("installing")
@@ -1272,12 +1355,22 @@ def _mods_install(index) -> None:
         try:
             if not game_dir:
                 raise mod_install.InstallError("no game folder")
+            if _minecraft_changed(target):
+                # another Minecraft was opened between the plan and the yes: these files are not for it
+                telemetry("  [mods] recusado: o Minecraft mudou desde o plano")
+                _UI.mods_state("failed", mod_install.TEXTS.get(lang, mod_install.TEXTS["pt"])["changed"])
+                _NOTICES.post("task_install_failed")
+                return
+            if plan.get("update") is True and skin_install.minecraft_game_open():
+                # the running game holds its .jar files: download and check them now, swap at close
+                _mods_update_stage(plan, str(game_dir), lang)
+                return
             res = mod_install.install(plan, game_dir, launcher, launcher_open=skin_install.launcher_running())
             telemetry(f"  [mods] instalado {len(res.written)} · reinstalado {len(res.reinstalled)} · "
                       f"já tinha {len(res.already)} · "
                       f"movido {len(res.moved)} · falhou {len(res.failed)}"
                       + (" · Fabric espera o launcher fechar" if res.fabric_wait else ""))
-            ok = bool(res.written or res.already or res.reinstalled or res.fabric)
+            ok = bool(res.written or res.already or res.reinstalled or res.added or res.fabric)
             _UI.mods_state("done" if ok else "failed", mod_install.summary(res, lang))
             # nothing new written, nothing failed, no Fabric step: it was all there already
             same = bool(res.already) and not (res.written or res.reinstalled or res.failed or res.fabric
@@ -1297,6 +1390,65 @@ def _mods_install(index) -> None:
                 _MODS.update(op=None, items=[], busy=False)
 
     threading.Thread(target=work, name="mod-install", daemon=True).start()
+
+
+UPDATE_RETRY_S = 8.0  # the game window closed, but Java may hold the files a few seconds more
+
+
+def _mods_update_stage(plan: dict, root: str, lang: str) -> None:
+    """"atualiza meus mods" said with the game open: each new file downloaded and checked now
+    (mods/.ombri-update), the swap kept and done the moment the game closes - the player keeps
+    playing and the next start has them (2026-12-13)."""
+    mt = mod_install.TEXTS.get(lang) or mod_install.TEXTS["pt"]
+    failed = mod_install.stage(plan, root)
+    staged = len(plan.get("files") or []) - len(failed)
+    telemetry(f"  [mods] atualização baixada: {staged} · falhou {len(failed)} · troca quando o jogo fechar")
+    if not staged:
+        mod_install.clear_stage(root, plan)
+        _UI.mods_state("failed", mt["failed"].format(names=", ".join(failed)))
+        _NOTICES.post("task_install_failed")
+        return
+    text = mt["staged"].format(n=staged) + (" " + mt["staged_failed"].format(names=", ".join(failed)) if failed else "")
+    _UI.mods_state("done", text)
+    _mods_update_keep(root, plan, lang)
+
+
+def _mods_update_keep(root: str, plan: dict, lang: str, at: float | None = None) -> None:
+    mt = mod_install.TEXTS.get(lang) or mod_install.TEXTS["pt"]
+    result: dict = {}
+
+    def act() -> None:
+        try:
+            res = mod_install.install(plan, root, None, fetch=mod_install.from_stage(root))
+            if any(why == "in_use" for _n, why in res.failed):
+                time.sleep(UPDATE_RETRY_S)  # Java still closing: once more (done files are "already" now)
+                again = mod_install.install(plan, root, None, fetch=mod_install.from_stage(root))
+                res.failed = again.failed
+                res.written += again.written
+                res.added += again.added
+                res.moved += again.moved
+                res.mods_changed = res.mods_changed or again.mods_changed
+            result["res"] = res
+        except Exception as exc:  # noqa: BLE001 - check_plan refused it: nothing written
+            telemetry(f"  [mods] atualização não aplicada: {type(exc).__name__}")
+        finally:
+            mod_install.clear_stage(root, plan)
+
+    def end(outcome: str) -> None:
+        if outcome == "done":
+            res = result.get("res")
+            ok = res is not None and bool(res.written or res.already or res.added)
+            telemetry(f"  [mods] atualização aplicada: {len(res.written) if res else 0} · "
+                      f"falhou {len(res.failed) if res else '-'}")
+            _UI.mods_state("done" if ok else "failed", mod_install.summary(res, lang) if res is not None
+                           else mt["failed"].format(names=str(plan.get("title") or "")))
+            _NOTICES.post("task_install_done" if ok and not res.failed else "task_install_failed")
+        elif outcome == "expired":
+            mod_install.clear_stage(root, plan)
+            _UI.mods_state("failed", mt["update_expired"])
+
+    _wait_for_launcher("mods_update", {"root": root, "plan": plan}, act, end, at=at,
+                       running=skin_install.minecraft_game_open)
 
 
 def _fabric_keep(root: str, game_version: str, lang: str, at: float | None = None) -> None:
@@ -1353,8 +1505,16 @@ def _pane_command(cmd: str) -> None:
         except ValueError:
             return
         if isinstance(state, dict):
-            _PANE.clear()
-            _PANE.update({k: v for k, v in state.items() if k in PANE_STATE_KEYS})
+            new = {k: v for k, v in state.items() if k in PANE_STATE_KEYS}
+            _PANE.update(new)  # never empty in between: "play X" reads it from another thread
+            for k in [k for k in _PANE if k not in new]:
+                _PANE.pop(k, None)
+        return
+    if cmd.startswith("song_result:"):
+        try:
+            _MUSIC.pane.result(json.loads(cmd.removeprefix("song_result:")))
+        except ValueError:
+            pass
         return
     if cmd == "pane_hidden:fullscreen":
         print(t("attention", text=texts.spoken("pane_fullscreen")))
@@ -1533,7 +1693,8 @@ def _ask_for_token(reason: str) -> bool:
     accepts has been saved. Falls back to a console prompt if the window
     can't open at all (no display, Qt missing)."""
     try:
-        code = subprocess.call([sys.executable, "-m", "client.gui.token_dialog", "--reason", reason])
+        code = subprocess.call([sys.executable, "-m", "client.gui.token_dialog", "--reason", reason],
+                               creationflags=own_python_flags())
     except OSError:
         code = 2
     if code in (0, 1):
@@ -1593,6 +1754,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         if status == "ok":
             _UI.features(session.features)  # a reconnect may have landed on an updated server
     session.start_keepalive(on_status=on_keepalive)
+    _start_agent(session)
+    last_played.start(on_known=_INSTALLED.warm)  # "atualiza meus mods" with no game open
     if session.usage:
         _UI.usage(*session.usage)
     _UI.features(session.features)  # "notes" shows the "Minhas notas" page
@@ -1619,6 +1782,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
     _send_ui_info(ui_keys)
     _show_announcement(session.announce)
     _show_survey(session)
+    _ask_share_questions(session)
     threading.Thread(target=_watch_for_updates, name="update-watch", daemon=True).start()
 
     # All three triggers, as in the original app: F6 mid-answer interrupts
@@ -1892,6 +2056,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         turn_id = uuid.uuid4().hex  # before the capture: the frame can travel ahead of the question under it
         early = None  # the frame sent at the first spoken word (client/net.py EarlyFrame), when it was
         speculator = None  # the live words sent at the first pause (client/net.py Speculator), when they were
+        heard_live = None  # the words heard live, kept for an agent plan's spoken reply
+        if used_trigger and _AGENT is not None:
+            _AGENT.voice.stop()  # a key press cuts the agent's line: the player is about to talk
         if used_trigger:
             print(t("capturing"))
             screenshot, no_screen_reason = _capture_for_turn(settings)
@@ -1924,11 +2091,14 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 speculator = session.speculator(
                     turn_id, game, controls=controls, shows_cards=True, guide=_guide_field(),
                     game_context=_game_context_field(game), visual=_visual_field(), mods=_mods_field(), skin=_skin_field(),
+                    agent=_AGENT is not None,
+                    music=_MUSIC.glance() if session.supports("music") else None,
                     no_screen_reason=no_screen_reason if screenshot is None else "")
                 # a second press (F8, the pad, the chat's mic) ends the take now (speed step 4a)
                 wav = _record(settings, live, on_speech=_speech_heard(early), finish=_finish_on_press(press_enders),
                               on_pause=_speculate_on_pause(speculator, live))
                 live_id = _live_result(live, wav)
+                heard_live = live.final if live is not None else None
                 _UI.state("pensando" if wav else "idle")
                 if wav and own_ears:
                     heard = own_voice.own_transcribe(own_ears, wav, voices.get(_voice).language)
@@ -1952,6 +2122,22 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                     _UI.chat_stage("screen")
         if spoken_text:
             question_text = spoken_text
+
+        # An agent task on (client/agent_session.py): a "sim" / "só os mods" / "cancelar" heard (or typed)
+        # while its plan waits is the reply, not a question; anything else stays a question.
+        agent_reply = _AGENT.heard(question_text or heard_live or "") if _AGENT is not None and _AGENT.active else None
+        if agent_reply:
+            if typed_chat:  # the typed reply's bubble gets its one-line answer
+                from client.gui.ui_texts import ui as _ui_text
+                _UI.chat_answer(_ui_text(voices.get(_voice).language, "agent_ack_" + agent_reply))
+                _UI.chat_done("answered_no_audio")
+            if early is not None:
+                early.cancel()
+            if speculator is not None:
+                speculator.cancel()
+            _UI.state("idle")
+            print("-" * 48)
+            continue
 
         if not wav and not question_text:
             if early is not None:
@@ -2073,6 +2259,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 visual=_visual_field(), on_visual=_apply_visual_message,
                 mods=_mods_field(), on_mods=_apply_mods_message,
                 skin=_skin_field(), on_skin=_apply_skin_message,
+                agent=_AGENT is not None,
+                music=_MUSIC.turn_field() if session.supports("music") else None,
+                on_music=lambda body: music_result(turn_id, body, _MUSIC),
                 on_detail=_UI.chat_stage,  # "skin_draw" / "skin_review" / "skin_edit": the chat's work phrases
                 early_frame=early,
             )
@@ -2136,6 +2325,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
 
         outcome = result.get("outcome")
         _UI.chat_done(str(outcome or "failed"))
+        if outcome == "agent" and _AGENT is not None:
+            _AGENT.expect()  # the server starts the task right after this turn: its card and voice follow
         if probe_turn:
             if outcome in ("need_game", "empty_question"):
                 ask_game_now = True
@@ -2143,7 +2334,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 continue
             if outcome.startswith("answered"):
                 no_game = True  # "qual é a missão?" gets an answer; a game opening ends this
-        if outcome not in ("note_saved", "note_discarded", "ignored"):
+        if outcome not in ("note_saved", "note_discarded", "ignored", "agent"):
             print(t("answer", text=result.get("answer_text", "")))
         elif outcome == "ignored":
             telemetry("  (janela de continuação: não era pra mim - ignorado)")
@@ -2254,6 +2445,17 @@ def _start_ui(settings) -> None:
 _DUCKER = None
 
 
+def _music_volume(step: float, sound=None) -> bool:
+    """"Abaixa / aumenta a música": the music app's own volume, through the ducker."""
+    return _DUCKER is not None and _DUCKER.music_volume(step, sound)
+
+
+# The player's music (client/music.py): the server asks, this PC does it.
+_MUSIC = MusicControl(volume=_music_volume, window=True, spotify=load_spotify_connected, pane=PanePlayer(
+    lambda: dict(_PANE) if _UI.enabled else {}, lambda n, video, title: _UI.song(n, video, title),
+    lambda op: _UI.visual({"action": "video", "op": op})))
+
+
 def _start_ducking() -> None:
     """Lower the game while Ombri speaks (client/ducking.py). Any failure
     (no pycaw, no COM) just means the game keeps its volume."""
@@ -2262,7 +2464,7 @@ def _start_ducking() -> None:
         from client import speech as client_speech
         from client.ducking import GameDucker
 
-        _DUCKER = GameDucker()
+        _DUCKER = GameDucker(music=_MUSIC.sound, window=_MUSIC.backend.is_music_pid)
         _DUCKER.restore_leftover()  # a game left quiet by a crash gets its volume back
         client_speech.speaking_hook = _DUCKER.speaking
     except Exception as exc:  # noqa: BLE001
@@ -2272,6 +2474,83 @@ def _start_ducking() -> None:
 def _restore_game_volume() -> None:
     if _DUCKER is not None:
         _DUCKER.restore_now()
+
+
+def _agent_play(pcm: bytes, cancel: threading.Event) -> None:
+    """One agent line through the speakers (its own short stream; a key press cuts it)."""
+    out = AudioOut()
+    try:
+        out.open()
+    except Exception:  # noqa: BLE001 - no output device: the card and the tray still say it
+        out.close(drain=False)
+        return
+    out.write(pcm, cancel)
+    if cancel.is_set():
+        out.interrupt()
+    else:
+        out.close(drain=True)
+
+
+def _agent_play_stream(pieces, cancel: threading.Event) -> None:
+    """A line whose audio arrives in pieces: one output stream, each piece written as it comes."""
+    out = AudioOut()
+    try:
+        out.open()
+    except Exception:  # noqa: BLE001 - no output device: the card and the tray still say it
+        out.close(drain=False)
+        return
+    for pcm in pieces:
+        out.write(pcm, cancel)
+        if cancel.is_set():
+            break
+    if cancel.is_set():
+        out.interrupt()
+    else:
+        out.close(drain=True)
+
+
+def _agent_own_say(text: str, cancel: threading.Event) -> bool:
+    """A line with no audio of its own, in the player's own voice key when they set one (Avançado)."""
+    own = own_voice.settings_for("voice")
+    if not own:
+        return False
+    out = AudioOut()
+    try:
+        out.open()
+    except Exception:  # noqa: BLE001
+        out.close(drain=False)
+        return False
+    speaker = own_voice.OwnSpeaker(own, out, cancel)
+    speaker.say(text)
+    speaker.finish()
+    if cancel.is_set():
+        out.interrupt()
+    else:
+        out.close(drain=True)
+    return speaker.spoke  # a key that failed half way still said it: never the same line again from the server
+
+
+def _agent_game_dir():
+    """The Java game's folder for an agent task: the last one read (the game is closed by then), else the
+    official launcher's default."""
+    found, _ = game_context.java_install_target()
+    found = found or last_played.get().game_dir
+    if found:
+        return found
+    default = Path(os.environ.get("APPDATA", "")) / ".minecraft"
+    return str(default) if (default / "options.txt").is_file() or (default / "mods").is_dir() else None
+
+
+def _start_agent(session) -> None:
+    """The app's side of level-3 agent tasks (client/agent_session.py): taps the socket for agent_*
+    messages, draws the card, speaks the progress / pitch / result lines, answers agent_pc_call off the UI
+    and audio threads. Inert until the server starts a task (it only does with its agent switch on)."""
+    global _AGENT
+    from client import agent_session
+    voice = agent_session.AgentVoice(play_pcm=_agent_play, load_clip=lambda name: load_line(name, _voice),
+                                     own_say=_agent_own_say, play_stream=_agent_play_stream)
+    _AGENT = agent_session.AgentSession(ui=_UI, voice=voice, session=session, lang=voices.get(_voice).language,
+                                        game_dir=_agent_game_dir, telemetry=telemetry)
 
 
 def _on_ui_command(cmd: str) -> None:
@@ -2296,13 +2575,18 @@ def _on_ui_command(cmd: str) -> None:
     elif cmd == "settings":
         # Not sent by the current UI (since 2026-11-21 the settings are a panel of
         # the main window, client/gui/settings_panel.py); kept for an older UI build.
-        subprocess.Popen([sys.executable, "-m", "client.gui.token_dialog", "--reason", "settings"], cwd=ROOT)
+        subprocess.Popen([sys.executable, "-m", "client.gui.token_dialog", "--reason", "settings"], cwd=ROOT,
+                         creationflags=own_python_flags())
     elif cmd == "relaunch_admin":
         _relaunch_as_admin()
     elif cmd == "restart_update":
         _restart_for_update()
     elif cmd in ("survey_open", "survey_later"):
         _answer_survey(cmd == "survey_open")
+    elif cmd in ("share_questions_yes", "share_questions_no"):
+        from client.config import save_user_settings
+
+        save_user_settings(share_questions=cmd == "share_questions_yes")  # Settings can change it later
     elif cmd == "notes_list" or cmd.startswith("notes_delete:"):
         _notes_command(cmd)
     elif cmd.startswith("recap_save:"):
@@ -2316,12 +2600,16 @@ def _on_ui_command(cmd: str) -> None:
         _games_command()
     elif cmd.startswith(("guide_state:", "guide_list:", "guide_open:")):
         _guide_command(cmd)  # the Build pane (client/gui/build_pane.py)
-    elif cmd.startswith(("pane_state:", "pane_hidden:")):
+    elif cmd.startswith(("pane_state:", "pane_hidden:", "song_result:")):
         _pane_command(cmd)  # the in-game pane (client/gui/game_pane.py)
     elif cmd.startswith("mods_install:"):
         _mods_install(cmd.removeprefix("mods_install:"))  # the card's own button: a clear yes
     elif cmd == "mods_cancel":
         _mods_cancel()
+    elif cmd.startswith("agent:"):
+        action, _, task_id = cmd.removeprefix("agent:").partition(":")
+        if _AGENT is not None:
+            _AGENT.click(action, task_id)  # the card's own button: a clear yes / cancel / Desfazer
     elif cmd == "skin_save":
         _skin_save()  # the skin card's own button
     elif cmd == "skin_add":
@@ -2504,6 +2792,25 @@ def _show_survey(session) -> None:
     _UI.notice("survey")
 
 
+SHARE_ASK_MAX_SHOWS = 2  # the "share my questions" notice, if it times out unanswered
+
+
+def _ask_share_questions(session) -> None:
+    """The "share my questions anonymously" notice (owner 2026-12-07): once,
+    only when the server advertises "share_questions" (store on, privacy text
+    live) and the player never answered. Unticked until "Sim"; letting it go
+    away is a "no" for now (shown again on a later start, up to the max)."""
+    from client.config import _read_user_settings, save_user_settings, share_questions_unasked
+
+    if not session.supports("share_questions") or not share_questions_unasked():
+        return
+    shows = int(_read_user_settings().get("share_questions_shows") or 0)
+    if shows >= SHARE_ASK_MAX_SHOWS:
+        return
+    save_user_settings(share_questions_shows=shows + 1)
+    _UI.notice("share_questions")
+
+
 def _answer_survey(join: bool) -> None:
     if not _SURVEY:
         return
@@ -2678,7 +2985,7 @@ def _tidy_shortcuts() -> None:
             env=dict(os.environ, PARCA_LNK=LAUNCH_SHORTCUT_NAME, PARCA_OLD_LNK=OLD_LAUNCH_SHORTCUT_NAME,
                      PARCA_SET_LNK=SETTINGS_SHORTCUT_NAME, PARCA_PYW=str(launcher or pythonw), PARCA_HOME=str(REPO_ROOT),
                      PARCA_ICO=str(ICON_PATH)),
-            capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True, timeout=20, creationflags=NO_WINDOW,
         ).returncode == 0
     except Exception:  # noqa: BLE001
         done = False
@@ -2703,14 +3010,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.settings:
         # Its own process, like at first launch; a running copy picks the new
         # voice up from its next turn. Always 0, so Parca.cmd doesn't pause.
-        subprocess.call([sys.executable, "-m", "client.gui.token_dialog", "--reason", "settings"])
+        subprocess.call([sys.executable, "-m", "client.gui.token_dialog", "--reason", "settings"],
+                        creationflags=own_python_flags())
         return 0
     if not os.environ.get("_GC_JUST_UPDATED") and check_for_update():
         # Run the freshly pulled code as a child in this same console (a
         # plain subprocess, not os.execv - on Windows execv detaches from
         # the console). The flag stops the child from checking again.
         env = dict(os.environ, _GC_JUST_UPDATED="1")
-        return subprocess.call([sys.executable, "-m", "client.main", *(argv or [])], env=env)
+        return subprocess.call([sys.executable, "-m", "client.main", *(argv or [])], env=env,
+                               creationflags=own_python_flags())
     # After the update step: a relaunching parent never gets here, so only
     # the copy that actually runs holds the lock.
     global _RELAUNCHED

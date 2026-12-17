@@ -25,6 +25,8 @@ import threading
 import time
 from pathlib import Path
 
+from client.proc import NO_WINDOW
+
 ROOT = Path(__file__).resolve().parents[2]  # client/gui/client.py -> repo root
 
 
@@ -48,7 +50,8 @@ class HudClient:
                 log = open(log_path, "a", encoding="utf-8")
             else:
                 log = subprocess.DEVNULL
-            flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0  # Ctrl+C stays main.py's
+            # a new group: Ctrl+C stays main.py's
+            flags = NO_WINDOW | (subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0)
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "client.gui.ui_process"] + (["--tray"] if start_in_tray else []),
                 cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, creationflags=flags,
@@ -241,6 +244,11 @@ class HudClient:
         if isinstance(body, dict) and (body.get("action") or body.get("items")):
             self._send({"type": "visual", **{k: v for k, v in body.items() if k != "type"}})
 
+    def song(self, n: int, video: str, title: str) -> None:
+        """"Play X" in the in-game pane's player (client/music.py PanePlayer); the UI answers with
+        "song_result:<json>"."""
+        self._send({"type": "song", "n": n, "id": video, "title": title})
+
     def pane(self, action: str) -> None:
         """The in-game pane itself, whatever it shows: "back" folds it into
         the orb (content kept), "show" unfolds it, "close" closes it."""
@@ -280,7 +288,8 @@ class HudClient:
         Only what the card shows goes over: title, kind, version, file count, size."""
         slim = [{"title": str(i.get("title") or "")[:80], "kind": str(i.get("kind") or ""),
                  "game_version": str(i.get("game_version") or ""), "files": len(i.get("files") or []),
-                 "size": int(i.get("size") or 0), "needs_loader": i.get("needs_loader")}
+                 "size": int(i.get("size") or 0), "needs_loader": i.get("needs_loader"),
+                 "update": i.get("update") is True}
                 for i in items if isinstance(i, dict)]
         self._send({"type": "chat_mods", "op": op, "items": slim})
 
@@ -311,6 +320,12 @@ class HudClient:
         if buttons:
             msg["buttons"] = [str(b)[:30] for b in buttons[:2]]
         self._send(msg)
+
+    def agent_card(self, card: dict) -> None:
+        """A level-3 agent task's card, whole (client/agent_session.py CardModel.snapshot()): the UI redraws
+        it in the chat (client/gui/agent_card.py); its buttons come back as "agent:<action>:<task_id>"."""
+        if isinstance(card, dict) and card.get("task_id"):
+            self._send({"type": "agent_card", "card": card})
 
     def chat_confirm(self, text: str) -> None:
         """A typed note: the chat shows "Sim, guardar" / "Não" under it."""

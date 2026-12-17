@@ -438,6 +438,56 @@ class IconButton(QPushButton):
 
 
 # ---------------------------------------------------------------------- cards
+class _TwoLines(QObject):
+    """A wrapped title at most two lines tall, ending in "…" when it is longer: a third line was
+    cut at the top of the card (2026-12-09: YouTube titles showed only their middle line)."""
+
+    def __init__(self, label: QLabel, text: str) -> None:
+        super().__init__(label)
+        self.label, self.text = label, text
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Resize:
+            self.fit()
+        return False
+
+    def fit(self) -> None:
+        w = self.label.width()
+        if w <= 0:
+            return
+        self.label.ensurePolished()  # the size and weight come from the stylesheet
+        fm = self.label.fontMetrics()
+        flags = int(Qt.TextFlag.TextWordWrap)
+        two = fm.lineSpacing() * 2
+
+        def fits(t: str) -> bool:
+            return fm.boundingRect(0, 0, w, 10000, flags, t).height() <= two
+
+        if fits(self.text):
+            shown = self.text
+        else:
+            lo, hi = 0, len(self.text)
+            while lo < hi:  # the longest start that fits with the "…"
+                mid = (lo + hi + 1) // 2
+                if fits(self.text[:mid].rstrip() + "…"):
+                    lo = mid
+                else:
+                    hi = mid - 1
+            shown = self.text[:lo].rstrip() + "…"
+        if self.label.text() != shown:
+            self.label.setText(shown)
+        # exactly the lines it shows: the card's layout squeezed it to 25 px for two 15 px lines,
+        # which cut the first line in half (2026-12-09)
+        need = fm.boundingRect(0, 0, w, 10000, flags, shown).height() + 2
+        if self.label.minimumHeight() != need:
+            self.label.setFixedHeight(need)
+            # set inside the layout's own pass: the layout kept the old height and laid the site line
+            # over the second title line - lay it out again once this pass is over
+            box = self.label.parentWidget()
+            if box is not None and box.layout() is not None:
+                QTimer.singleShot(0, box.layout().activate)
+
+
 class ChatCard(Panel):
     """One card under an answer: the kind's icon, the title and the site. A
     left click opens the URL in the browser; nothing happens before that. A
@@ -457,9 +507,9 @@ class ChatCard(Panel):
             self.setToolTip(f"{ui(lang, 'chat_card_open')}\n{self.url}")
         else:
             self.setToolTip(card["title"])
-        self.setFixedHeight(64 + SHADOW_PAD * 2)
+        self.setFixedHeight(70 + SHADOW_PAD * 2)  # two title lines + the site line (64 cut them, 2026-12-09)
         row = QHBoxLayout(self)
-        row.setContentsMargins(SHADOW_PAD + 10, SHADOW_PAD + 6, SHADOW_PAD + 12, SHADOW_PAD + 8)
+        row.setContentsMargins(SHADOW_PAD + 10, SHADOW_PAD + 2, SHADOW_PAD + 12, SHADOW_PAD + 2)  # room for 2 title lines
         row.setSpacing(12)
         self.thumb = QFrame()
         self.thumb.setObjectName("thumb")
@@ -498,7 +548,8 @@ class ChatCard(Panel):
             title = title[:TITLE_MAX - 1].rstrip() + "…"
         self.title = _label(title, size=13, weight=600)
         self.title.setWordWrap(True)
-        self.title.setMaximumHeight(36)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.title.installEventFilter(_TwoLines(self.title, title))
         col.addWidget(self.title)
         meta = ui(lang, f"chat_kind_{self.kind}")
         if card["site"]:
@@ -772,6 +823,9 @@ class ChatTurn(QWidget):
         self.skin_row = QWidget()  # a skin Ombri drew: front/back preview and "Salvar skin" (set_skin)
         self.skin_row.hide()
         a.addWidget(self.skin_row)
+        self.agent_row = QVBoxLayout()  # a level-3 agent task's card (client/gui/agent_card.py)
+        self.agent_row.setContentsMargins(0, 6, 0, 0)
+        a.addLayout(self.agent_row)
         # The actions: copy · outra resposta · 👍 👎 (26 px icon buttons), on hover only.
         self.actions = _Fader()
         acts = QHBoxLayout(self.actions)
@@ -933,7 +987,14 @@ class ChatTurn(QWidget):
             return
         self.finished = True
         self.stop_work()
-        if not self.answer_text and outcome == "note":
+        if not self.answer_text and outcome == "agent":
+            # a level-3 task: its card is the answer, and it is drawn inside answer_card (agent_row)
+            self.mini.set_thinking(False)
+            self.dots.hide()
+            self.stage = ""
+            self.stage_row.hide()
+            self.answer_card.show()
+        elif not self.answer_text and outcome == "note":
             # a typed note: its result line (show_note_result) is the whole answer
             self.mini.set_thinking(False)
             self.answer_card.hide()
@@ -1008,7 +1069,8 @@ class ChatTurn(QWidget):
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(8)
-            kind = ui(self.lang, "chat_mods_kind_" + str(item.get("kind") or "mod")) \
+            kind = ui(self.lang, "chat_mods_kind_update") if item.get("update") else \
+                ui(self.lang, "chat_mods_kind_" + str(item.get("kind") or "mod")) \
                 if item.get("kind") in ("mod", "shader", "resourcepack", "loader") else ""
             bits = [f"<b>{_esc(item.get('title') or '')}</b>", kind,
                     f"Minecraft {_esc(item.get('game_version') or '')}"]
@@ -1021,7 +1083,7 @@ class ChatTurn(QWidget):
             text = _label(" · ".join(b for b in bits if b), size=13, color=TEXT_2)
             text.setWordWrap(True)
             h.addWidget(text, 1)
-            btn = QPushButton(ui(self.lang, "chat_mods_install"))
+            btn = QPushButton(ui(self.lang, "chat_mods_update" if item.get("update") else "chat_mods_install"))
             btn.setObjectName("primary" if op == "plan" else "small")
             btn.setFixedHeight(30)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2544,6 +2606,7 @@ class ChatView(QWidget):
     close_requested = Signal()
     confirm_answered = Signal(bool)        # a typed note's "Sim, guardar" / "Não"
     mods_answered = Signal(str)            # a Minecraft install card: "mods_install:<i>" / "mods_cancel"
+    agent_answered = Signal(str)           # an agent task card: "agent:<yes|only_mods|no|cancel|undo>:<task_id>"
     skin_save_requested = Signal()         # a skin card's "Salvar skin"
     skin_add_requested = Signal()          # its "Colocar" (into the launcher's library)
     skin_skip_requested = Signal()         # its "Agora não"
@@ -2562,6 +2625,7 @@ class ChatView(QWidget):
         self.keys = {"ask": "F8", "note": "F6"}
         self.game: str | None = None
         self.turns: list[ChatTurn] = []
+        self.agent_cards: dict = {}  # task_id -> AgentCard (client/gui/agent_card.py), newest last
         self._follow = True
         self._links_count = 0
         self.coach = hints_mod.Hints()  # the window swaps in its shared one
@@ -2909,6 +2973,25 @@ class ChatView(QWidget):
                 turn.set_mods_state(state, text)
                 self._after_growth()
                 return
+
+    def agent_card(self, snap: dict) -> None:
+        """A level-3 agent task's card (client/agent_session.py sends the whole state each time): drawn under
+        the newest answer the first time, then redrawn where it is - the player may have asked something
+        meanwhile. The in-game pane is never opened from here (D5: only a step with pictures, via `visual`)."""
+        from client.gui.agent_card import AgentCard
+        tid = str(snap.get("task_id") or "")
+        card = self.agent_cards.get(tid)
+        if card is None:
+            card = AgentCard(self.lang)
+            card.answered.connect(self.agent_answered.emit)
+            turn = self._current()
+            turn.agent_row.addWidget(card)
+            turn.answer_card.show()  # agent_row is inside it: hidden until an answer, or after a typed note
+            self.agent_cards[tid] = card
+            while len(self.agent_cards) > 4:  # only the last few tasks keep a live card object
+                self.agent_cards.pop(next(iter(self.agent_cards)))
+        card.set_snapshot(snap)
+        self._after_growth()
 
     def show_skin(self, name: str, preview_b64: str) -> None:
         """A skin Ombri drew, under the newest answer (each change is a new card)."""

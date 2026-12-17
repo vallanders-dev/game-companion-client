@@ -88,11 +88,14 @@ def saved_line(path: Path, language: str) -> str:
 def reveal(path) -> bool:
     """Explorer, on the file itself (selected). Only a file that exists; never a shell."""
     import subprocess
+
+    from client.proc import NO_WINDOW
+
     p = Path(str(path or ""))
     if os.name != "nt" or not p.is_file():
         return False
     try:
-        subprocess.Popen(f'explorer /select,"{p}"', creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        subprocess.Popen(f'explorer /select,"{p}"', creationflags=NO_WINDOW)
         return True
     except OSError:
         return False

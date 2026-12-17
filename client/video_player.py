@@ -53,8 +53,15 @@ web engine is ~450 MB more on every tester's update). Instead:
   starts Edge hidden while Ombri itself starts, so the start's burst and its
   focus grab happen before the game, never during it. A leftover Edge from
   an older Ombri on the same profile is closed before a start.
-- In the app, Windows may refuse the foreground lock (it did on 2026-12-04);
-  the warm start is what keeps the game's focus then.
+- Windows refuses that lock to Ombri in mid-game; a tiny new process of ours may take it
+  (`_FrontLock`, 2026-12-16: 6 of 6 starts behind a game took its focus before, 0 of 4 with it).
+- **The page's address says `localhost`, never 127.0.0.1**: the music labels refuse their songs
+  (error 150) to a page whose address is a number. Same PC, same minutes, signed in, 2026-12-16:
+  0 of 8 songs from 127.0.0.1, 7 of 7 from localhost.
+- **YouTube may want the player signed in** ("confirm you're not a bot"): error 150 as well.
+  `refusal()` tells the two apart; `sign_in()` opens the same profile as an ordinary Edge window for
+  the player to sign in, and starts the hidden one again when they close it. Ombri never reads that
+  profile: all it knows is whether videos have played since (`youtube_state()`).
 - No Edge on the PC: `available()` is False and the pane offers the link
   in the browser instead (honest degradation).
 
@@ -69,32 +76,39 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
+import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from client.proc import NO_WINDOW
 
 # THE SWITCH (owner 2026-12-06): 0.1.30 ships WITHOUT the in-game video player. Off = a YouTube
 # result is a chat card that opens in the browser (as in 0.1.29): no "No painel" button, no Edge
 # started with Ombri or ever, the pane ignores video messages, and the pane state tells the server
 # `videos: false` (server/visual_pane.py), so Ombri never says it plays a video in the pane.
 # Checked by eval/video_switch_harness.py. Turn back on only after the owner's live player pass.
-VIDEO_IN_PANE = False
+VIDEO_IN_PANE = True  # on for 0.1.31 (2026-12-09: 5 full plays live, see pending.md)
 
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 PAGE_PATH = "/ombri-player.html"
 WINDOW_TITLE = "Ombri video"
 POLL_S = 0.5            # how often the worker reads the player's state while a video is up
+START_POLL_S = 0.1      # ...and while it loads
 START_TIMEOUT_S = 12.0  # Edge up and the page's player ready
 CMD_WAIT_S = 8.0       # the page's long poll for commands: held this long when there is none
 STATE_MAX = 2048        # bytes: the page's state post (a few numbers)
 PAGE_ANSWER_S = 5.0     # a page just loaded answers within this (it posts at once)
 PAGE_SILENT_S = 8.0     # a page that posted nothing for this long is gone (it posts every 0.4 s)
 FOCUS_GUARD_S = 4.0     # after Edge starts: how long the focus stays locked and watched
-LSFW_LOCK, LSFW_UNLOCK = 1, 2
+LOCK_TIMEOUT_S = 3.0    # the tiny process that locks the focus (~0.1 s on a quiet PC)
 # where Edge's first window opens: it un-minimizes itself ~0.3 s in and showed at (0, 0), the
 # top-left of the screen (owner's test 2026-12-04); far off every monitor it is never seen (the pane
 # shows its page through a DWM thumbnail)
@@ -105,6 +119,7 @@ NORMAL_PRIORITY, BELOW_NORMAL_PRIORITY = 0x20, 0x4000
 # PC, 2026-12-04; the same video played on fine when reloaded) is reloaded where it was, this many times
 RECOVER_DELAYS_S = (0.0, 5.0, 15.0)  # one reload per entry: at once (a blip), then later (the network)
 RECOVER_MAX = len(RECOVER_DELAYS_S)
+ECO_AFTER_S = 5.0  # a video playing smoothly this long: Edge goes into efficiency mode (_eco)
 RECOVER_RESET_S = 60.0  # played this long after a reload: the next failure starts the count again
 SEEK_MAX_S = 3600
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
@@ -113,6 +128,15 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtu
 # this video outside YouTube" (101 and 150 are the same thing).
 STATES = {-1: "unstarted", 0: "ended", 1: "playing", 2: "paused", 3: "buffering", 5: "cued"}
 EMBED_BLOCKED = (101, 150, 153)
+OEMBED = "https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D"
+REASON_WAIT_S = 2.5     # asking YouTube why it refused: never longer (a slow DNS lookup is not the player's problem)
+# next to the profile, nothing else in it: "youtube", whether videos play ("plays" | "wall"), and "signin",
+# whether a sign-in page was ever opened since the last Disconnect. Never whether someone did sign in.
+STATE_NAME = "player_state.json"
+# YouTube's own sign-in address (its "Sign in" button goes here), so the account reaches YouTube too
+SIGN_IN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube&continue="
+               + urllib.parse.quote("https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=%2F", safe=""))
+COOKIES_SAVED_S = 35.0  # Edge writes its cookies to disk every 30 s, and when it quits by itself
 EDGE_FLAGS = (
     "--no-first-run", "--no-default-browser-check", "--disable-sync",
     # Edge's background services. Edge's extensions stay on (--disable-extensions and
@@ -123,13 +147,26 @@ EDGE_FLAGS = (
     "--disable-component-update",
     "--disable-background-networking", "--disable-default-apps", "--no-pings", "--disable-breakpad",
     "--disable-features=Translate,msEdgeSidebarV2,msUndersideButton,msHubApps,"
-    "msEntityExtraction,SpareRendererForSitePerProcess,CalculateNativeWinOcclusion",
+    # HardwareMediaKeyHandling off: Windows never lists Ombri's video as something playing, so
+    # "pausa a música" and the keyboard's media keys can't reach it (client/music.py, 2026-12-11)
+    "msEntityExtraction,SpareRendererForSitePerProcess,CalculateNativeWinOcclusion,HardwareMediaKeyHandling",
     "--autoplay-policy=no-user-gesture-required",
     # the video never goes to a hardware overlay plane: on some graphics cards a captured window
     # (our DWM thumbnail) then shows a black box where the video is (WebView2/OBS reports, 2026-12-04)
     "--disable-direct-composition-video-overlays",
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     "--disable-background-timer-throttling",
+)
+# "Play X": YouTube Music's website in an ordinary window behind the game (client/music.py MusicWindow).
+# Its media keys stay ON: that is how Windows lists it and "pausa a música" reaches it. Windows' "is it
+# covered" check off is what lets a page nobody sees start playing (eval/music_behind_probe.py). The
+# sign-in window uses the same ones: an Edge already running keeps the switches it was started with.
+MUSIC_FLAGS = (
+    "--no-first-run", "--no-default-browser-check", "--disable-sync",
+    "--autoplay-policy=no-user-gesture-required",
+    "--disable-features=msImplicitSignin,msEdgeImplicitSignin,msSeamlessSignIn,CalculateNativeWinOcclusion,Translate",
+    "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling", "--window-position=120,120", "--window-size=900,640",
 )
 
 
@@ -153,21 +190,69 @@ def _job_for_edge():
 def _close_leftover_edge(profile: Path) -> int:
     """Edge processes still running on the player's profile (an older Ombri
     that did not close them): a new start would be handed to them and fail."""
-    try:
-        import psutil
-    except ImportError:
-        return 0
-    mark = f"--user-data-dir={profile}".lower()
     n = 0
-    for p in psutil.process_iter(["name", "cmdline"]):
+    for p in _profile_edges(profile):
         try:
-            if (p.info["name"] or "").lower() == "msedge.exe" and any(
-                    a.lower() == mark for a in (p.info["cmdline"] or [])):
-                p.kill()
-                n += 1
+            p.kill()
+            n += 1
         except Exception:  # noqa: BLE001 - gone already / not ours to touch
             continue
     return n
+
+
+def _profile_edges(profile: Path) -> list:
+    """Edge's processes on that profile, and no other Edge."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    mark = f"--user-data-dir={profile}".lower()
+    out = []
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() == "msedge.exe" and any(a.lower() == mark for a in p.cmdline()):
+                out.append(p)
+        except Exception:  # noqa: BLE001 - gone already / not ours to touch
+            continue
+    return out
+
+
+def _ask_to_close(pids: set[int]) -> None:
+    """WM_CLOSE to every window of these processes, as the X does: Edge saves its cookies and quits."""
+    try:
+        import win32con
+        import win32gui
+        import win32process
+
+        def visit(hwnd, _):
+            # its browser windows only: the hidden helper ones would be destroyed under it
+            if (win32process.GetWindowThreadProcessId(hwnd)[1] in pids
+                    and win32gui.GetClassName(hwnd).startswith("Chrome_WidgetWin")):
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            return True
+
+        win32gui.EnumWindows(visit, None)
+    except Exception:  # noqa: BLE001 - not Windows, or a window went away meanwhile
+        pass
+
+
+def _has_window(pids: set[int]) -> bool:
+    """One of these processes has an ordinary window, up or minimized (the hidden player's is a tool window)."""
+    import win32con
+    import win32gui
+    import win32process
+
+    found: list[int] = []
+
+    def visit(hwnd, _):
+        if (win32process.GetWindowThreadProcessId(hwnd)[1] in pids and win32gui.IsWindowVisible(hwnd)
+                and win32gui.GetClassName(hwnd).startswith("Chrome_WidgetWin")
+                and not win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOOLWINDOW):
+            found.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return bool(found)
 
 
 def video_id_of(url: str) -> str | None:
@@ -208,6 +293,55 @@ def start_seconds_of(url: str) -> int:
     return max(0, min(h * 3600 + mi * 60 + s, 24 * 3600))
 
 
+def _edge_env() -> dict:
+    """Ombri's environment without __COMPAT_LAYER. Windows sets it on programs it watches for
+    compatibility (an installer, whatever the installer or Explorer opens) and every child inherits it;
+    Edge, seeing it, starts itself again as ANOTHER process and quits: the window was then never found,
+    so it kept its taskbar button as a program called "Ombri video" (owner, 2026-12-16)."""
+    return {k: v for k, v in os.environ.items() if k.upper() != "__COMPAT_LAYER"}
+
+
+class _Adopted:
+    """An Edge browser process this module did not start itself (Edge started itself again): the part of
+    Popen the player uses."""
+
+    def __init__(self, pid: int) -> None:
+        import win32api
+
+        self.pid = pid
+        # SYNCHRONIZE | TERMINATE | SET_QUOTA (the job needs the last two)
+        self._handle = win32api.OpenProcess(0x00100000 | 0x0001 | 0x0100, False, pid)
+
+    def poll(self) -> int | None:
+        import win32event
+
+        return None if win32event.WaitForSingleObject(self._handle, 0) == win32event.WAIT_TIMEOUT else 0
+
+    def terminate(self) -> None:
+        import win32api
+
+        win32api.TerminateProcess(self._handle, 1)
+
+
+def _relaunched_edge(profile: Path) -> _Adopted | None:
+    """The browser process now running on the player's own profile, after the one started here quit."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    mark = f"--user-data-dir={profile}".lower()
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() != "msedge.exe":
+                continue
+            args = [a.lower() for a in p.cmdline()]
+            if mark in args and not any(a.startswith("--type=") for a in args):
+                return _Adopted(p.pid)
+        except Exception:  # noqa: BLE001 - gone already / not ours to touch
+            continue
+    return None
+
+
 def find_edge() -> Path | None:
     """msedge.exe: Windows' App Paths entry first, then the usual folders."""
     try:
@@ -236,6 +370,56 @@ def profile_dir() -> Path:
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Parca" / "player"
 
 
+def music_dir() -> Path:
+    """The music window's own profile: the player's Edge above is running with its media keys off, and
+    a second start on its profile would join it."""
+    return profile_dir().with_name("music")
+
+
+def ask_oembed(video_id: str) -> str:
+    """YouTube's public answer about playing a video outside YouTube: "forbidden" (its owner says
+    no), "open", or "" when it can't be known. Asked from the player's PC, without any account."""
+    try:
+        req = urllib.request.Request(OEMBED + video_id, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=REASON_WAIT_S) as r:  # noqa: S310 - a fixed https address
+            return "open" if r.status == 200 else ""
+    except urllib.error.HTTPError as exc:
+        return "forbidden" if exc.code in (401, 403) else ""
+    except Exception:  # noqa: BLE001 - no network, slow: not known
+        return ""
+
+
+def refusal(answer: str, known: str, again: bool) -> str:
+    """Why YouTube refused (error 101 / 150 / 153): "forbidden" (the video's owner), "signin" (it wants
+    an account), or "refused" when it could be either. `answer`: ask_oembed's. `known`: what this
+    profile did last ("plays" | "wall" | ""). `again`: the two videos before were refused too."""
+    if answer == "forbidden":
+        return "forbidden"
+    if answer == "open" and (known != "plays" or again):
+        return "signin"
+    return "refused"
+
+
+def clear_profile(folder: Path) -> bool:
+    """"Sign out": empties one of Ombri's two profiles. Only ever a folder `profile_dir()` or `music_dir()`
+    names right now, a real one, exactly %LOCALAPPDATA%\\Parca\\player or ...\\music; anything else is refused."""
+    base = os.environ.get("LOCALAPPDATA") or ""
+    folder = Path(folder)
+    if not base or not Path(base).is_absolute() or folder not in (profile_dir(), music_dir()) \
+            or folder.parts[-2:] not in (("Parca", "player"), ("Parca", "music")) or folder.parent.parent != Path(base):
+        return False
+    if not folder.exists():
+        return True
+    if not folder.is_dir() or any(p.is_symlink() or p.is_junction() for p in (folder, folder.parent)):
+        return False
+    for _ in range(6):  # Edge lets go of its files a moment after it quits
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            return True
+        time.sleep(0.5)
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # The page
 # --------------------------------------------------------------------------- #
@@ -248,18 +432,26 @@ PAGE = """<!DOCTYPE html>
 (function(){
   var q = new URLSearchParams(location.search);
   var vid = q.get("v") || "", start = parseInt(q.get("t") || "0", 10) || 0;
-  var hold = q.get("a") === "0";  // opened while Ombri is busy: cued, it starts on play()
+  var hold = q.get("a") !== "1";  // opened while Ombri is busy: cued, it starts on play()
+  // a=2, a song asked for while Ombri is busy: it starts, and stops at its first frame until play(), so
+  // Ombri knows whether YouTube plays it before saying so
+  var probe = q.get("a") === "2", accepted = false;
   var key = q.get("k") || "", gen = q.get("g") || "0", gone = false;
   var player = null, ready = false, error = null;
   window.ombri = {
     state: function(){
-      var s = null, t = 0, d = 0;
-      try { if (player && ready) { s = player.getPlayerState(); t = player.getCurrentTime(); d = player.getDuration(); } } catch (e) {}
+      var s = null, t = 0, d = 0, v = null;
+      try { if (player && ready) { s = player.getPlayerState(); t = player.getCurrentTime(); d = player.getDuration(); v = player.getVolume(); } } catch (e) {}
       return JSON.stringify({g: gen, vid: vid, ready: ready, error: error, state: s, time: t, duration: d, hold: hold,
-                             iw: innerWidth, ih: innerHeight, dpr: devicePixelRatio});
+                             probe: probe, accepted: accepted, volume: v, iw: innerWidth, ih: innerHeight, dpr: devicePixelRatio});
     },
-    play: function(){ hold = false; if (player && ready) player.playVideo(); },
-    pause: function(){ hold = true; if (player && ready) player.pauseVideo(); },
+    play: function(){ hold = probe = false; if (player && ready) player.playVideo(); },
+    pause: function(){ hold = true; probe = false; if (player && ready) player.pauseVideo(); },
+    volume: function(step){
+      if (!player || !ready) return;
+      if (player.isMuted()) player.unMute();
+      player.setVolume(Math.max(5, Math.min(100, player.getVolume() + step)));
+    },
     seek: function(delta){
       if (!player || !ready) return;
       var d = player.getDuration() || 0, t = player.getCurrentTime() + delta;
@@ -277,6 +469,7 @@ PAGE = """<!DOCTYPE html>
     if (c.do === "play") ombri.play();
     else if (c.do === "pause") ombri.pause();
     else if (c.do === "seek") ombri.seek(+c.s || 0);
+    else if (c.do === "volume") ombri.volume(+c.s || 0);
     else if (c.do === "go" && typeof c.url === "string" && c.url.indexOf(location.origin + "/") === 0) { gone = true; location.replace(c.url); }
   }
   function listen(){
@@ -295,9 +488,13 @@ PAGE = """<!DOCTYPE html>
   tag.onerror = function(){ error = "offline"; };
   document.head.appendChild(tag);
   window.onYouTubeIframeAPIReady = function(){
-    player = new YT.Player("p", {videoId: vid, playerVars: {autoplay: hold ? 0 : 1, playsinline: 1, rel: 0,
+    player = new YT.Player("p", {videoId: vid, playerVars: {autoplay: hold && !probe ? 0 : 1, playsinline: 1, rel: 0,
       start: start, origin: location.origin}, events: {
-        onReady: function(){ ready = true; if (!hold) player.playVideo(); },
+        onReady: function(){ ready = true; if (!hold || probe) player.playVideo(); },
+        onStateChange: function(e){
+          if (e.data === 1 || e.data === 3) accepted = true;
+          if (e.data === 1 && probe) { probe = false; player.pauseVideo(); player.seekTo(start, true); }
+        },
         onError: function(e){ error = e.data; }
     }});
   };
@@ -384,7 +581,7 @@ class PageServer:
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, name="video-page", daemon=True).start()
 
-    def url(self, video_id: str, start: int = 0, autoplay: bool = True) -> str:
+    def url(self, video_id: str, start: int = 0, autoplay: bool = True, probe: bool = False) -> str:
         """The page for `video_id` ("" = the empty page), as a NEW generation: from now on only
         that page's state counts, and commands queued for the page before are dropped."""
         with self._cond:
@@ -396,10 +593,10 @@ class PageServer:
         q = {"v": video_id}
         if start:
             q["t"] = str(int(start))
-        if not autoplay:
-            q["a"] = "0"
+        q["a"] = "1" if autoplay else "2" if probe else "0"
         q["k"], q["g"] = self.key, str(g)
-        return f"http://127.0.0.1:{self.port}{PAGE_PATH}?{urllib.parse.urlencode(q)}"
+        # localhost by name: the labels refuse their songs to an address that is a number (module docstring)
+        return f"http://localhost:{self.port}{PAGE_PATH}?{urllib.parse.urlencode(q)}"
 
     def go(self, url: str) -> None:
         """The page up now (an older generation) loads `url`, made by `url()` just before."""
@@ -585,16 +782,100 @@ def _give_focus_back(hwnd: int, previous: int) -> bool:
     return True
 
 
-def _lock_foreground(lock: bool) -> bool:
-    """LockSetForegroundWindow: while locked, no other program (Edge) can take
-    the foreground from the game. Released by Windows itself when the player
-    presses Alt or clicks. False when Windows refused (or not Windows)."""
-    try:
-        import ctypes
+def _eco_qos(pids: set[int], on: bool = True) -> int:
+    """Windows 11 efficiency mode (EcoQoS, the leaf in Task Manager) for these processes: Windows
+    runs them on slower clocks and efficient cores, behind the game. Edge does this to its own
+    background tabs. Owner, 2026-12-09: the game lagged a little while moving with a video on.
+    Priority stays as _set_priority has it (below normal starved the player). Only while a video
+    plays smoothly: loading in efficiency mode took 13.5 s once and timed out once. Returns how many took."""
+    import ctypes
 
-        return bool(ctypes.windll.user32.LockSetForegroundWindow(LSFW_LOCK if lock else LSFW_UNLOCK))
-    except Exception:  # noqa: BLE001
+    class _State(ctypes.Structure):
+        _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong), ("StateMask", ctypes.c_ulong)]
+
+    k = ctypes.windll.kernel32
+    state = _State(1, 1, 1 if on else 0)  # PROCESS_POWER_THROTTLING_CURRENT_VERSION, EXECUTION_SPEED
+    done = 0
+    for pid in pids:
+        h = k.OpenProcess(0x0200, False, pid)  # PROCESS_SET_INFORMATION
+        if not h:
+            continue
+        try:
+            if k.SetProcessInformation(h, 4, ctypes.byref(state), ctypes.sizeof(state)):  # ProcessPowerThrottling
+                done += 1
+        finally:
+            k.CloseHandle(h)
+    return done
+
+
+def _unminimize(hwnd: int) -> bool:
+    """Edge's window minimized (it starts minimized, and Windows can minimize it later): a
+    minimized window is not drawn, so the pane showed one frozen frame while YouTube's sound
+    and clock went on (2026-12-09, a whole tutorial). Restored where it was, off-screen, WITHOUT
+    activation: SetWindowPlacement(SW_SHOWNOACTIVATE) kept the foreground 6 of 6 times, while
+    ShowWindow(SW_SHOWNOACTIVATE) and SC_RESTORE handed it to Edge. True when it was minimized."""
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.windll.user32
+    if not u.IsIconic(wintypes.HWND(int(hwnd))):
         return False
+
+    class WP(ctypes.Structure):
+        _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                    ("ptMinPosition", wintypes.POINT), ("ptMaxPosition", wintypes.POINT),
+                    ("rcNormalPosition", wintypes.RECT)]
+
+    wp = WP()
+    wp.length = ctypes.sizeof(WP)
+    if not u.GetWindowPlacement(wintypes.HWND(int(hwnd)), ctypes.byref(wp)):
+        return False
+    wp.flags, wp.showCmd = 0, 4  # SW_SHOWNOACTIVATE
+    u.SetWindowPlacement(wintypes.HWND(int(hwnd)), ctypes.byref(wp))
+    return True
+
+
+class _FrontLock:
+    """LockSetForegroundWindow: while locked, no other program (Edge) can take the keyboard from
+    the game. Windows lifts it by itself when the player presses Alt or clicks another window.
+
+    Windows refuses it to a program behind the game that the player isn't using: Ombri, in mid-game.
+    But a program that has just started may do it - the same right Edge's first window used to take the
+    keyboard (2026-12-16: 6 of 6 starts took it, and Minecraft paused). So a tiny process of ours asks
+    for it and keeps it until `free()`."""
+
+    CODE = ("import ctypes,sys;u=ctypes.windll.user32;u.GetDesktopWindow();"
+            "ok=u.LockSetForegroundWindow(1);sys.stdout.write('1' if ok else '0');sys.stdout.flush();"
+            "sys.stdin.read();u.LockSetForegroundWindow(2)")
+
+    def __init__(self) -> None:
+        self.held = False
+        self._proc = None
+
+    def take(self) -> bool:
+        self.free()
+        if os.name != "nt":
+            return False
+        try:
+            self._proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", self.CODE], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          creationflags=NO_WINDOW, env=_edge_env())
+            late = threading.Timer(LOCK_TIMEOUT_S, self._proc.kill)  # one that hangs never holds the video
+            late.start()
+            self.held = self._proc.stdout.read(1) == b"1"
+            late.cancel()
+        except OSError:
+            self.held = False
+        return self.held
+
+    def free(self) -> None:
+        proc, self._proc, self.held = self._proc, None, False
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                try:
+                    pipe.close()  # its input ends: it unlocks and quits
+                except OSError:
+                    pass
 
 
 def offsets_of(window: tuple[int, int, int, int], client_origin: tuple[int, int],
@@ -690,7 +971,8 @@ class Snapshot:
     video_id: str = ""
     time: float = 0.0
     duration: float = 0.0
-    error: str = ""
+    error: str = ""  # for "blocked": forbidden | signin | refused (see refusal()), or signing (its window is open)
+    accepted: bool = False  # YouTube has started it, even if it now waits for Ombri to finish speaking
 
     @property
     def playing(self) -> bool:
@@ -728,7 +1010,7 @@ class VideoPlayer:
         self._guard_until = 0.0  # Edge's own activation: watched until then (FOCUS_GUARD_S)
         self._guard_cap = 0.0
         self._guard_prev = 0
-        self._locked = False      # LockSetForegroundWindow held while Edge starts
+        self._front = _FrontLock()  # the game's focus, held while Edge starts
         self._kept_hidden = False # Edge took the focus once: hidden until its start is over
         self._frame: tuple[int, int, int, int] | None = None  # where the page sits in Edge's window
         self._placed: tuple | None = None  # the box last given to Windows (moved only when it changes)
@@ -738,10 +1020,26 @@ class VideoPlayer:
         self._recover_t = 0.0  # the second the last reload started at
         self._priority = BELOW_NORMAL_PRIORITY
         self._job = None
+        self._eco_pids: set[int] = set()  # Edge processes now in efficiency mode
+        self._playing_since = 0.0  # when the video last started playing smoothly (0: not playing)
         self._thumb = 0          # the DWM thumbnail drawing Edge's page into the pane's window
         self._thumb_pair = (0, 0)  # (pane window, Edge window) it was made for
         self._thumb_props = None   # (destination, source) last given to Windows
         self._move = None         # the latest mouse move over the video, not yet sent
+        self._signing = ""        # "signing" | "closing": the profile is in the player's hands (youtube_state)
+        self._signin_seen = False  # its window was up
+        self._signin_gone = 0.0    # ...and closed, at
+        self._then_music = False   # the music window's sign-in opens when this one closes
+        self._music_signing = 0.0  # that one is up, or was asked for at this time
+        self._saved: dict | None = None  # STATE_NAME, as last read or written
+        self._saved_lock = threading.Lock()  # the worker and Settings both write it
+        self._music_look = 0.0    # the next look at the music window's titles (signed_in)
+        self._music_pids: dict[int, bool] = {}
+        self._refusals = 0        # videos refused in a row with none playing between
+        self._why: tuple | None = None  # (video, deadline, [answer]): asking YouTube why it refused
+        self._opened = 0.0        # when this video was asked of the page
+        self._revived = False     # this video's page went silent once and was started again
+        self._log = None          # this video's play log: [last report, stalls, stalled s, reloads, max time]
 
     # ---- the Qt side ----------------------------------------------------------
     def available(self) -> bool:
@@ -752,14 +1050,110 @@ class VideoPlayer:
     def snapshot(self) -> Snapshot:
         with self._shared.lock:
             s = self._shared.snap
-            return Snapshot(s.status, s.video_id, s.time, s.duration, s.error)
+            return Snapshot(s.status, s.video_id, s.time, s.duration, s.error, s.accepted)
 
-    def open(self, video_id: str, start: int = 0, autoplay: bool = True) -> bool:
-        """autoplay False: the video loads and waits (cued) for `play()` - Ombri is speaking."""
+    def open(self, video_id: str, start: int = 0, autoplay: bool = True, probe: bool = False) -> bool:
+        """autoplay False: the video loads and waits (cued) for `play()` - Ombri is speaking.
+        `probe` (with autoplay False): it starts and stops at its first frame, so `accepted` says
+        whether YouTube plays it."""
         if not VIDEO_ID.match(video_id or "") or not self.available():
             return False
+        if self._signing:
+            self._set(Snapshot("blocked", video_id, error="signing"))
+            return True
         self._set(Snapshot("starting", video_id))
-        self._send("open", video_id, int(start), bool(autoplay))
+        self._send("open", video_id, int(start), bool(autoplay), bool(probe))
+        return True
+
+    # ---- YouTube's sign-in ------------------------------------------------------
+    def _folder(self) -> Path:
+        return self.profile or profile_dir()
+
+    def _known(self, new: str | None = None) -> str:
+        """What this profile did last: "plays" (a video played), "wall" (YouTube wanted an account) or
+        "" (nothing tried since the last sign-in or sign-out). `new` writes it. Never which video."""
+        return self._state(**({} if new is None else {"youtube": new}))["youtube"]
+
+    def _state(self, **new) -> dict:
+        """STATE_NAME, with `new` written in it: each value keeps the other."""
+        path = self._folder().parent / STATE_NAME
+        with self._saved_lock:
+            if self._saved is None:
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raw = {}
+                raw = raw if isinstance(raw, dict) else {}
+                self._saved = {"youtube": raw["youtube"] if raw.get("youtube") in ("plays", "wall") else "",
+                               "signin": raw.get("signin") is True}
+            if any(self._saved[k] != v for k, v in new.items()):
+                self._saved = {**self._saved, **new}
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(self._saved), encoding="utf-8")
+                except OSError:
+                    pass
+            return self._saved
+
+    def signed_in(self) -> bool:
+        """For Settings' Disconnect: a sign-in page was open since the last one, so there may be an account
+        to forget. Nobody looks whether there is. The music window has its own "Sign in", which skips
+        Ombri's button: its title tells (Backend.music_page_signs_in), looked at every 2 s until then."""
+        if not self._state()["signin"] and self.available() and time.monotonic() >= self._music_look:
+            self._music_look = time.monotonic() + 2.0
+            try:
+                if self._music_page_signs_in():
+                    self._state(signin=True)
+            except Exception:  # noqa: BLE001 - a window that closed meanwhile: the next look
+                pass
+        return self._state()["signin"]
+
+    def _music_page_signs_in(self) -> bool:
+        from client.music import Backend  # noqa: PLC0415 - music.py reads this module
+
+        return Backend().music_page_signs_in(self._music_pids)
+
+    def youtube_state(self) -> str:
+        """For Settings: "noedge" | "signing" (the sign-in window is open) | "closing" (Edge is being
+        restarted) | "plays" | "wall" | "" (not tried)."""
+        if not self.available():
+            return "noedge"
+        return self._signing or ("signing_music" if self._music_signing else self._known())
+
+    def sign_in(self, music: bool = False) -> bool:
+        """The player asked to sign in to YouTube: an ordinary Edge window, on Ombri's own profile, where
+        only they and Google see what is typed. When they close it the hidden player starts again.
+        `music`: the music window's sign-in opens right after. Two Edges, so two sign-ins: in one, the
+        video and the song share a volume and closing the player ends the song (impossible.md)."""
+        if not self.available() or self._signing:
+            return False
+        # before "signing": the worker may look right now, and no window yet is not a closed one
+        self._signin_seen, self._signin_gone = False, time.monotonic()
+        self._signing, self._then_music = "signing", music
+        self._send("signin")
+        return True
+
+    def sign_out(self) -> bool:
+        """The player asked Ombri's player to forget their account: its own profile folder is emptied."""
+        if not self.available() or self._signing:
+            return False
+        self._signing = "closing"
+        self._send("signout")
+        return True
+
+    def music_sign_in(self) -> bool:
+        """The same for the music window's profile: an ordinary window in front, the player asked for it.
+        Nothing here reads what happened in it."""
+        if not self.available():
+            return False
+        folder = music_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            self.popen([str(self.edge), f"--user-data-dir={folder}", *MUSIC_FLAGS, "--new-window", SIGN_IN_URL],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=NO_WINDOW, env=_edge_env())
+        except OSError:
+            return False
         return True
 
     def warm(self) -> None:
@@ -776,6 +1170,10 @@ class VideoPlayer:
     def seek(self, seconds: float) -> None:
         s = max(-SEEK_MAX_S, min(float(seconds), SEEK_MAX_S))
         self._send("cmd", "seek", {"s": round(s, 1)})
+
+    def volume(self, step: float) -> None:
+        """Louder or quieter: `step` is a fraction of the whole (0.2 = 20 %); never down to silence."""
+        self._send("cmd", "volume", {"s": round(max(-1.0, min(float(step), 1.0)) * 100)})
 
     def place(self, rect: tuple[int, int, int, int] | None) -> None:
         """Physical screen pixels of the video area, or None to hide the window."""
@@ -831,18 +1229,28 @@ class VideoPlayer:
             self._shared.snap = snap
 
     def _run(self) -> None:
-        next_poll = 0.0
+        next_poll = next_look = 0.0
         while True:
             guarding = time.monotonic() < self._guard_until  # Edge is new: watch the focus closely
             # the state is read every POLL_S whatever comes in: the pane's commands used to keep the
             # queue busy and the poll never ran (2026-12-04: the pane said 0:00 while YouTube played)
             if time.monotonic() >= next_poll:
                 try:
-                    self._sweep()
+                    if time.monotonic() >= next_look:
+                        next_look = time.monotonic() + POLL_S
+                        if self._signing:
+                            self._signin_tick()
+                        if self._music_signing:
+                            self._music_signin_tick()
+                        self._sweep()
+                        self._eco()
+                    if self._hwnd and self._thumb_props is not None and _unminimize(self._hwnd):
+                        # minimized while the video shows (the pane froze on one frame): drawn again
+                        print("[vídeo] o Edge foi minimizado durante o vídeo: restaurado (sem foco)", flush=True)
                     self._poll()
                 except Exception as exc:  # noqa: BLE001
                     print(f"[vídeo] poll: {exc}", flush=True)
-                next_poll = time.monotonic() + POLL_S
+                next_poll = time.monotonic() + (START_POLL_S if self.snapshot().status == "starting" else POLL_S)
             try:
                 cmd = self._q.get(timeout=0.015 if guarding else max(0.01, next_poll - time.monotonic()))
             except queue.Empty:
@@ -852,8 +1260,17 @@ class VideoPlayer:
                 if cmd[0] == "quit":
                     self._quit()
                     return
-                if cmd[0] == "open":
-                    self._open(cmd[1], cmd[2], cmd[3] if len(cmd) > 3 else True)
+                if cmd[0] == "signin":
+                    self._open_signin()
+                elif cmd[0] == "signout":
+                    self._clear()
+                elif self._signing and cmd[0] in ("open", "warm", "idle"):
+                    pass  # Edge is the player's until they close that window
+                elif cmd[0] in ("open", "warm") and self._proc is None and self._left_signing_in():
+                    if cmd[0] == "open":
+                        self._set(Snapshot("blocked", cmd[1], error="signing"))
+                elif cmd[0] == "open":
+                    self._open(cmd[1], cmd[2], *cmd[3:])
                 elif cmd[0] == "idle" and self._linked:
                     self._load("", 0, True, wait=False)
                     self._set_priority(BELOW_NORMAL_PRIORITY)
@@ -879,7 +1296,111 @@ class VideoPlayer:
                 print(f"[vídeo] {cmd[0]}: {exc}", flush=True)
                 if cmd[0] == "open":
                     self._set(Snapshot("error", cmd[1], error=str(exc)[:120]))
+                if cmd[0] in ("open", "warm"):
                     self._drop_edge()
+                if cmd[0] in ("signin", "signout"):
+                    self._signing = ""
+
+    def _release_profile(self) -> None:
+        """The hidden Edge quits and nothing is left on its profile: asked first, so what the
+        player typed there is saved; ended only if it stays."""
+        folder = self._folder()
+        _ask_to_close({p.pid for p in _profile_edges(folder)})
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end and _profile_edges(folder):
+            time.sleep(0.1)
+        self._drop_edge()
+        if _close_leftover_edge(folder):
+            time.sleep(0.5)
+
+    def _open_signin(self) -> None:
+        """An ordinary window, so Google treats it as the Edge it is: no --app, none of the player's
+        switches, and out of our job (closing Ombri must not cut the player's sign-in short)."""
+        self._set(Snapshot("blocked", self.snapshot().video_id, error="signing"))
+        self._release_profile()
+        folder = self._folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        self._signin_seen, self._signin_gone = False, time.monotonic()
+        self.popen([str(self.edge), f"--user-data-dir={folder}", "--no-first-run", "--no-default-browser-check",
+                    "--disable-sync", "--new-window", SIGN_IN_URL],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   creationflags=NO_WINDOW, env=_edge_env())
+        print("[vídeo] janela de entrar no YouTube aberta", flush=True)
+
+    def _left_signing_in(self) -> bool:
+        """Ombri was closed and opened with the sign-in window still up: it is the player's, not a leftover."""
+        pids = {p.pid for p in _profile_edges(self._folder())}
+        if not pids or not _has_window(pids):
+            return False
+        self._signing, self._signin_seen, self._signin_gone = "signing", True, time.monotonic()
+        self._state(signin=True)
+        return True
+
+    def _signin_tick(self) -> None:
+        """Waits for the player to close the sign-in window, then starts the hidden player again."""
+        if self._signing != "signing":
+            return
+        pids = {p.pid for p in _profile_edges(self._folder())}
+        now = time.monotonic()
+        if pids and _has_window(pids):
+            self._signin_seen, self._signin_gone = True, now
+            self._state(signin=True)  # now, not when it closes: Ombri may be closed by then
+            return
+        if pids and not self._signin_seen and now - self._signin_gone < START_TIMEOUT_S:
+            return  # still opening
+        if pids and self._signin_seen and now - self._signin_gone < COOKIES_SAVED_S:
+            _ask_to_close(pids)  # Edge stayed in the background: it may still have the sign-in to write
+            return
+        if not pids and not self._signin_seen and now - self._signin_gone < 3.0:
+            return  # the process is not there yet
+        _close_leftover_edge(self._folder())
+        self._signing = "closing"
+        self._known("")  # nobody looked inside: the next video will tell
+        self._refusals = 0
+        print("[vídeo] janela de entrar no YouTube fechada", flush=True)
+        if self._then_music and self._signin_seen and self.music_sign_in():
+            self._music_signing = time.monotonic()
+            # up before the hidden player starts: its focus lock would keep this one behind
+            while (time.monotonic() - self._music_signing < 5.0 and not self._music_window_up()
+                   and ("quit",) not in self._q.queue):
+                time.sleep(0.1)
+        self._then_music = False
+        self._restart_hidden()
+
+    @staticmethod
+    def _music_window_up() -> bool:
+        from client.music import Backend  # noqa: PLC0415 - music.py reads this module
+
+        return Backend().music_signing()
+
+    def _music_signin_tick(self) -> None:
+        up = self._music_window_up()
+        if up:
+            self._state(signin=True)
+        if not self._signing and time.monotonic() - self._music_signing > 5.0 and not up:
+            self._music_signing = 0.0
+
+    def _restart_hidden(self) -> None:
+        self._set(Snapshot("idle"))
+        try:
+            self._ensure_edge()
+        except Exception as exc:  # noqa: BLE001 - the next video tries again
+            print(f"[vídeo] warm: {exc}", flush=True)
+            self._drop_edge()
+        self._signing = ""
+
+    def _clear(self) -> None:
+        self._release_profile()
+        done = clear_profile(self._folder())
+        if self.profile is None:  # the real one, not a test's: the music window's account goes too
+            # ended, not asked: a song playing would answer "Leave app?", and nothing in it is kept
+            if _close_leftover_edge(music_dir()):
+                time.sleep(0.5)
+            done = clear_profile(music_dir()) and done
+        print(f"[vídeo] perfil do player limpo: {'sim' if done else 'não'}", flush=True)
+        self._state(youtube="", **({"signin": False} if done else {}))  # not cleared: it can be tried again
+        self._refusals = 0
+        self._restart_hidden()
 
     def _ensure_edge(self) -> None:
         if self._proc is not None and self._proc.poll() is None and self._linked:
@@ -887,7 +1408,7 @@ class VideoPlayer:
         self._drop_edge()
         if self._server is None:
             self._server = PageServer()
-        prof = self.profile or profile_dir()
+        prof = self._folder()
         prof.mkdir(parents=True, exist_ok=True)
         left = _close_leftover_edge(prof)
         if left:
@@ -902,27 +1423,29 @@ class VideoPlayer:
             pass
         # Edge activates its new window by itself: lock the foreground first (released when the
         # guard ends, in _guard)
-        self._locked = _lock_foreground(True)
-        if not self._locked:
+        if not self._front.take():
             print("[vídeo] o Windows recusou travar o foco: só a guarda protege o jogo", flush=True)
         self._guard_until = time.monotonic() + START_TIMEOUT_S
         self._guard_prev = previous
         startup = None
-        flags = 0
+        flags, suspended = NO_WINDOW, 0
         if os.name == "nt":
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startup.wShowWindow = 7  # SW_SHOWMINNOACTIVE: no flash, the game keeps the focus
+            # SW_HIDE: Edge's first window is born hidden, so it has no taskbar button even before it is
+            # styled (SW_SHOWMINNOACTIVE, until 2026-12-16, showed one for ~50 ms); _apply shows it
+            startup.wShowWindow = 0
             if self._job is None:
                 self._job = _job_for_edge()
             if self._job is not None:  # suspended until it is in the job: its children are too
-                flags = 0x4 | 0x4000  # CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS
+                suspended = 0x4  # CREATE_SUSPENDED
+                flags |= suspended | BELOW_NORMAL_PRIORITY
         self._proc = self.popen([str(self.edge), f"--user-data-dir={prof}",
                                  *EDGE_FLAGS, "--window-size=480,270", f"--window-position={OFFSCREEN},{OFFSCREEN}",
                                  f"--app={self._server.url('')}"],
                                 startupinfo=startup, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, creationflags=flags)
-        if flags:
+                                stderr=subprocess.DEVNULL, creationflags=flags, env=_edge_env())
+        if suspended:
             self._into_job(self._proc)
         deadline = time.monotonic() + START_TIMEOUT_S
         # the window first, within milliseconds: styled never-activating and hidden before the
@@ -931,6 +1454,14 @@ class VideoPlayer:
         while time.monotonic() < deadline and self._hwnd is None and os.name == "nt":
             self._hwnd = _find_window(self._proc.pid)
             if self._hwnd is None:
+                if self._proc.poll() is not None:  # Edge started itself again (see _edge_env): that one is ours
+                    again = _relaunched_edge(prof)
+                    if again is not None:
+                        print(f"[vídeo] o Edge se reiniciou: sigo o processo novo ({again.pid})", flush=True)
+                        self._proc = again
+                        if self._job is not None:
+                            self._into_job(again)
+                        continue
                 time.sleep(0.02)
         if self._hwnd:
             print(f"[vídeo] janela do Edge achada em {time.monotonic() - (deadline - START_TIMEOUT_S):.2f}s", flush=True)
@@ -943,6 +1474,8 @@ class VideoPlayer:
             self._guard_until = time.monotonic() + FOCUS_GUARD_S
             self._guard_cap = self._guard_until + FOCUS_GUARD_S  # never longer: the video must show
             self._guard()
+        elif os.name == "nt":  # a window nobody hides would sit in the taskbar: no Edge is better
+            raise RuntimeError("Edge's window was not found")
         # the empty page answers through our server (its first state post): Edge is ready
         while time.monotonic() < deadline and not self._server.state()[1]:
             self._guard_sleep(0.1)
@@ -968,6 +1501,25 @@ class VideoPlayer:
                     k.CloseHandle(h)
         except Exception:  # noqa: BLE001 - no job (not Windows): nothing to trim
             pass
+
+    def _eco(self) -> None:
+        """Efficiency mode for every Edge process while the video has played smoothly for
+        ECO_AFTER_S (Edge starts new processes as it needs them: those too); off the moment it
+        loads, buffers, pauses or stops, so loading always gets the full machine."""
+        if self._job is None or os.name != "nt":
+            return
+        want = self._playing_since > 0 and time.monotonic() - self._playing_since >= ECO_AFTER_S
+        try:
+            import win32job
+
+            pids = set(win32job.QueryInformationJobObject(self._job, win32job.JobObjectBasicProcessIdList)) if want else set()
+        except Exception:  # noqa: BLE001 - the job going away with Edge
+            return
+        if want and pids - self._eco_pids:
+            _eco_qos(pids - self._eco_pids, True)
+        elif not want and self._eco_pids:
+            _eco_qos(self._eco_pids, False)
+        self._eco_pids = pids if want else set()
 
     def _set_priority(self, cls: int) -> None:
         """Every Edge process's priority, through the job. Below normal while Edge waits (its start
@@ -1045,6 +1597,8 @@ class VideoPlayer:
                 u.ShowWindowAsync(hwnd, win32con.SW_HIDE)
             self._placed = None
             return
+        if _unminimize(hwnd):
+            print("[vídeo] o Edge estava minimizado: restaurado (sem foco)", flush=True)
         for _ in range(2):  # size it, then measure where the page landed; once more if that moved
             box, keep = window_box(rect, self._frame)
             if box[2:] != self._placed or not win32gui.IsWindowVisible(hwnd):
@@ -1200,9 +1754,7 @@ class VideoPlayer:
                 # would then go on, and the video stay hidden, forever (seen in the harness 2026-12-04)
                 self._guard_until = min(max(self._guard_until, time.monotonic() + 1.0), self._guard_cap)
             return
-        if self._locked:
-            _lock_foreground(False)
-            self._locked = False
+        self._front.free()
         if self._kept_hidden:
             self._kept_hidden = False
             if self._hwnd:
@@ -1217,35 +1769,26 @@ class VideoPlayer:
                 return
             time.sleep(min(0.015, left) if time.monotonic() < self._guard_until else left)
 
-    def _open(self, video_id: str, start: int, autoplay: bool = True) -> None:
+    def _open(self, video_id: str, start: int, autoplay: bool = True, probe: bool = False) -> None:
         self._ensure_edge()
+        self._why = None
+        self._revived = False
         self._stall_since = 0.0
         self._recoveries = 0
         self._recover_due = None
+        self._log = [time.monotonic(), 0, 0.0, 0, 0.0]
         self._set_priority(NORMAL_PRIORITY)
-        self._load(video_id, start, autoplay)
+        self._load(video_id, start, autoplay, probe=probe)
         self._show()
-        deadline = time.monotonic() + START_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if self._hwnd is None and self._proc is not None:
-                self._hwnd = _find_window(self._proc.pid)
-            if self._hwnd and not self._styled:
-                _style_window(self._hwnd, None)
-                self._styled = True
-                self._show()
-            self._poll(video_id)
-            if self.snapshot().status not in ("starting", "unstarted", "cued"):
-                break
-            self._guard_sleep(0.2)
-        if self.snapshot().status == "starting":
-            self._set(Snapshot("error", video_id, error="timeout"))
+        self._opened = time.monotonic()
+        self._poll()  # then _run, often while it loads: a command (pause, close) never waits for YouTube
 
-    def _load(self, video_id: str, start: int, autoplay: bool, wait: bool = True) -> None:
+    def _load(self, video_id: str, start: int, autoplay: bool, wait: bool = True, probe: bool = False) -> None:
         """The page loads `video_id` ("" = the empty page). With `wait`, until the new page
         answers; a page that never does (Edge hung) gets Edge started again, once."""
         assert self._server is not None
         for attempt in (1, 2):
-            self._server.go(self._server.url(video_id, start, autoplay))
+            self._server.go(self._server.url(video_id, start, autoplay, probe))
             if not wait:
                 return
             end = time.monotonic() + PAGE_ANSWER_S
@@ -1259,10 +1802,10 @@ class VideoPlayer:
                 self._ensure_edge()
         raise RuntimeError("Edge's page did not answer")
 
-    def _poll(self, video_id: str | None = None) -> None:
+    def _poll(self) -> None:
         if not self._linked or self._server is None:
             return
-        vid = video_id or self.snapshot().video_id
+        vid = self.snapshot().video_id
         if not vid or self.snapshot().status in ("idle", "error", "blocked"):
             return
         d, seq = self._server.state()
@@ -1270,10 +1813,7 @@ class VideoPlayer:
         if (self._server.gen, seq) != self._seen[:2]:
             self._seen = (self._server.gen, seq, now)
         elif now - self._seen[2] > PAGE_SILENT_S and self._recover_due is None:
-            # the page stopped answering (Edge closed by hand, hung): the next video starts Edge again
-            print("[vídeo] a página do Edge parou de responder", flush=True)
-            self._set(Snapshot("error", vid, error="page_silent"))
-            self._drop_edge()
+            self._silent(vid)
             return
         if not d:
             return
@@ -1284,18 +1824,27 @@ class VideoPlayer:
             blocked = isinstance(err, int) and err in EMBED_BLOCKED
             if not blocked and self._recover(vid, d):
                 return
+            reason = self._refused(vid) if blocked else str(err)
+            if not reason:
+                return  # still asking YouTube why: the pane keeps saying it loads
             # the code and the time only, never the video
-            print(f"[vídeo] o YouTube não tocou (erro {err}, aos {float(d.get('time') or 0):.0f}s)", flush=True)
-            self._set(Snapshot("blocked" if blocked else "error", vid, error=str(err)))
+            print(f"[vídeo] o YouTube não tocou (erro {err}{' ' + reason if blocked else ''}, "
+                  f"aos {float(d.get('time') or 0):.0f}s)", flush=True)
+            self._set(Snapshot("blocked" if blocked else "error", vid, error=reason))
             return
         if self._recover_due is not None and self._recover_due[1] == vid:
             self._recover_due = None  # the page plays again by itself: no reload
+        starting = now - self._opened < START_TIMEOUT_S
         if not d.get("ready"):
+            if not starting and self.snapshot().status == "starting":
+                # the page never got YouTube's player (no network, most likely)
+                self._set(Snapshot("error", vid, error="timeout"))
             return
         status = STATES.get(d.get("state"), "starting")
         if status in ("unstarted", "cued"):
             # loaded and waiting for Ombri to finish (opened with autoplay off) is a paused video
-            status = "paused" if d.get("hold") else ("starting" if video_id else "paused")
+            # (with its player up and nothing playing for long, YouTube shows something of its own: an ad)
+            status = "starting" if d.get("probe") or (starting and not d.get("hold")) else "paused"
         now = time.monotonic()
         if status == "buffering":
             self._stall_since = self._stall_since or now
@@ -1304,9 +1853,97 @@ class VideoPlayer:
             self._stall_since = 0.0
             if stalled >= STALL_LOG_S:  # the time only, never the video
                 print(f"[vídeo] carregando por {stalled:.1f}s no meio do vídeo", flush=True)
+            if self._log is not None and stalled >= 0.5:
+                self._log[1] += 1
+                self._log[2] += stalled
         if self._recoveries and status == "playing" and float(d.get("time") or 0) > self._recover_t + RECOVER_RESET_S:
             self._recoveries = 0
-        self._set(Snapshot(status, vid, float(d.get("time") or 0), float(d.get("duration") or 0)))
+        if status != "playing":
+            self._playing_since = 0.0
+        elif not self._playing_since:
+            self._playing_since = now
+        if status == "playing":
+            self._refusals = 0
+            self._known("plays")
+        self._set(Snapshot(status, vid, float(d.get("time") or 0), float(d.get("duration") or 0),
+                           accepted=d.get("accepted") is True))
+        self._play_log(status, float(d.get("time") or 0), float(d.get("duration") or 0))
+
+    def _refused(self, vid: str) -> str:
+        """Why YouTube refused this video (refusal()), or "" while its answer is on the way."""
+        now = time.monotonic()
+        if self._why is None or self._why[0] != vid:
+            got: list[str] = []
+            threading.Thread(target=lambda: got.append(ask_oembed(vid)), name="video-why", daemon=True).start()
+            self._why = (vid, now + REASON_WAIT_S, got)
+        _, until, got = self._why
+        if not got and now < until:
+            return ""
+        reason = refusal(got[0] if got else "", self._known(), self._refusals > 1)
+        self._why = None
+        if reason != "forbidden":  # (that one is about the video, not about this PC)
+            self._refusals += 1
+        if reason == "signin":
+            self._known("wall")
+        return reason
+
+    def _silent(self, vid: str) -> None:
+        """The page stopped answering in the middle of a video: Edge starts again by itself and the same
+        video goes on where it was, once; a second time it is said."""
+        last = self.snapshot()
+        d = (self._server.state()[0] or {}) if self._server is not None else {}
+        print(f"[vídeo] a página do Edge parou de responder ({self._why_silent()})", flush=True)
+        if self._revived:
+            self._set(Snapshot("error", vid, error="page_silent"))
+            self._drop_edge()
+            return
+        self._revived = True
+        playing = last.status in ("playing", "buffering", "starting") and not d.get("hold")
+        self._set(Snapshot("starting" if playing else "paused", vid, last.time, last.duration, accepted=last.accepted))
+        self._drop_edge()
+        try:
+            self._ensure_edge()
+            self._set_priority(NORMAL_PRIORITY)
+            self._load(vid, int(last.time), playing)
+            self._opened = time.monotonic()
+            self._show()
+            print("[vídeo] abri o mesmo vídeo de novo, de onde estava", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[vídeo] de novo: {exc}", flush=True)
+            self._set(Snapshot("error", vid, error="page_silent"))
+            self._drop_edge()
+
+    def _why_silent(self) -> str:
+        """For overlay.log: what Edge was doing (nothing about the video)."""
+        try:
+            import ctypes
+
+            import psutil
+
+            if self._proc is None or self._proc.poll() is not None:
+                return "o Edge fechou"
+            kids = psutil.Process(self._proc.pid).children(recursive=True)
+            pages = sum("--type=renderer" in k.cmdline() for k in kids)
+            hung = bool(self._hwnd and ctypes.windll.user32.IsHungAppWindow(ctypes.c_void_p(int(self._hwnd))))
+            return f"janela {'travada' if hung else 'viva'}, {pages} página(s), PC em {psutil.cpu_percent(0.2):.0f}%"
+        except Exception as exc:  # noqa: BLE001
+            return type(exc).__name__
+
+    def _play_log(self, status: str, t: float, dur: float) -> None:
+        """overlay.log, the times only (never the video): where the video is every minute, and at
+        its end how it went - so a whole watch can be checked afterwards (stalls, reloads)."""
+        lg = self._log
+        if lg is None:
+            return
+        lg[4] = max(lg[4], t)
+        now = time.monotonic()
+        if status == "ended":
+            print(f"[vídeo] terminou: {lg[4]:.0f}s de {dur:.0f}s, travou {lg[1]}x ({lg[2]:.1f}s), "
+                  f"recarregou {lg[3]}x", flush=True)
+            self._log = None
+        elif status == "playing" and now - lg[0] >= 60:
+            lg[0] = now
+            print(f"[vídeo] tocando: {t:.0f}s de {dur:.0f}s, travou {lg[1]}x ({lg[2]:.1f}s)", flush=True)
 
     def _recover(self, vid: str, d: dict) -> bool:
         """The video had played and then failed: load it again where it was, playing or paused
@@ -1322,6 +1959,8 @@ class VideoPlayer:
             playing = last.status in ("playing", "buffering") and not d.get("hold")
             delay = RECOVER_DELAYS_S[self._recoveries]
             self._recoveries += 1
+            if self._log is not None:
+                self._log[3] += 1
             print(f"[vídeo] o YouTube falhou (erro {d.get('error')}) aos {t:.0f}s: recarregando em {delay:.0f}s "
                   f"({self._recoveries}/{RECOVER_MAX})", flush=True)
             due = self._recover_due = (time.monotonic() + delay, vid, t, playing)
@@ -1340,6 +1979,8 @@ class VideoPlayer:
         self._thumb_drop()
         self._linked = False
         self._set_priority(BELOW_NORMAL_PRIORITY)  # the job outlives Edge: a new Edge starts below normal
+        self._playing_since = 0.0
+        self._eco_pids = set()
         self._placed = None
         if self._proc is not None and self._proc.poll() is None:
             try:
@@ -1350,9 +1991,7 @@ class VideoPlayer:
         self._hwnd = None
         self._styled = False
         self._kept_hidden = False
-        if self._locked:
-            _lock_foreground(False)
-            self._locked = False
+        self._front.free()
 
     def _quit(self) -> None:
         if self._hwnd:

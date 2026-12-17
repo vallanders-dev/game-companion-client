@@ -6,9 +6,9 @@ can't ship here: the update brings client/bin/Ombri.exe, and the first launch
 copies it next to runtime\\pythonw.exe - the folder updates never touch,
 where it finds python314.dll and python314._pth. It's tried once with a tiny
 script before anything uses it; until that passes, everything stays on
-pythonw.exe as before. Only Ombri-Setup.exe installs (runtime\\); the old
-instalar-parca.cmd .venv installs keep pythonw.exe (a venv's pythonw is a
-launcher for another Python, a renamed copy would not be one)."""
+pythonw.exe as before. The old instalar-parca.cmd installs (a .venv, no
+runtime\\) get theirs in .venv\\Scripts, with the base Python's DLLs beside
+it (client/venv_launcher.py)."""
 from __future__ import annotations
 
 import hashlib
@@ -18,7 +18,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from client import venv_launcher
 from client.config import _read_user_settings, save_user_settings
+from client.proc import NO_WINDOW
 from client.updater import INSTALL_MARKER, REPO_ROOT
 
 LAUNCHER_NAME = "Ombri.exe"
@@ -29,31 +31,52 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def install_launcher() -> Path | None:
-    """runtime\\Ombri.exe once it's in place and has run; None otherwise
-    (not an Ombri-Setup.exe install, nothing shipped yet, or the try failed).
-    Best-effort and silent: a failure only means Task Manager keeps saying
-    Python."""
-    source = REPO_ROOT / "client" / "bin" / LAUNCHER_NAME
-    runtime = REPO_ROOT / "runtime"
-    if os.name != "nt" or not INSTALL_MARKER.exists() or not (runtime / "pythonw.exe").exists() \
-            or not source.exists():
-        return None
-    dest = runtime / LAUNCHER_NAME
+def _place_in_runtime(runtime: Path) -> tuple[Path, str]:
+    source, dest = REPO_ROOT / "client" / "bin" / LAUNCHER_NAME, runtime / LAUNCHER_NAME
+    if not dest.exists() or _sha256(dest) != _sha256(source):
+        shutil.copy2(source, dest)  # refused while it runs: the next launch copies it
+    return dest, _sha256(dest)
+
+
+def _runs(launcher: Path) -> bool:
+    """The one try: it starts and loads the app's heaviest libraries. A Windows error box (a missing DLL)
+    would wait on the player's screen: the error mode, which the child inherits, keeps it away."""
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    before = k32.SetErrorMode(0x8003)  # FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX
     try:
-        if not dest.exists() or _sha256(dest) != _sha256(source):
-            shutil.copy2(source, dest)  # refused while it runs: the next launch copies it
-        have = _sha256(dest)
+        return subprocess.run([str(launcher), "-c", "import client.updater, win32api, PySide6.QtWidgets"],
+                              cwd=REPO_ROOT, timeout=30, creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        k32.SetErrorMode(before)
+
+
+def install_launcher() -> Path | None:
+    """Ombri.exe once it's in place and has run: in runtime\\ (Ombri-Setup.exe)
+    or .venv\\Scripts (instalar-parca.cmd). None otherwise (not an install,
+    nothing shipped yet, or the try failed). Best-effort and silent: a
+    failure only means Task Manager keeps saying Python."""
+    runtime, venv = REPO_ROOT / "runtime", REPO_ROOT / ".venv"
+    if os.name != "nt" or not INSTALL_MARKER.exists() or not (REPO_ROOT / "client" / "bin" / LAUNCHER_NAME).exists():
+        return None
+    try:
+        if (runtime / "pythonw.exe").exists():
+            dest, have = _place_in_runtime(runtime)
+        elif Path(sys.prefix).resolve() == venv.resolve():  # this process is that venv's Python
+            dest = venv_launcher.place(venv)
+            if dest is None:
+                return None
+            have = venv_launcher.signature(dest)
+        else:
+            return None
     except OSError:
         return None
     if _read_user_settings().get("launcher_ok") == have:
         return dest
-    try:
-        ok = subprocess.run([str(dest), "-c", "import client.updater"], cwd=REPO_ROOT, timeout=30,
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        ok = False
-    if not ok:
+    if not _runs(dest):
         return None
     save_user_settings(launcher_ok=have)
     return dest

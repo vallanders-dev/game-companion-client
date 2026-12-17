@@ -961,6 +961,7 @@ class MainWindow(QWidget):
         names = {str(f) for f in features}
         self.notes_enabled = "notes" in names
         self.guide_enabled = "build_guide" in names
+        self.settings.set_share_available("share_questions" in names)
         self._refresh()  # drops the notes view when the feature is gone
 
     def set_notes(self, items: list[dict], error: str = "") -> None:

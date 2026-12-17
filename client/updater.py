@@ -49,6 +49,7 @@ import zipfile
 from pathlib import Path
 
 from client import sigcheck
+from client.proc import NO_WINDOW
 
 PUBLIC_REPO = "vallanders-dev/game-companion-client"
 # The public half of the release signing key (tools/release_signing.py pubkey).
@@ -118,7 +119,7 @@ def _latest_release(timeout: float = 5.0) -> dict | None:
 # without this flag, Windows opens a console window for each call, which
 # flashes on screen and closes (seen 2026-10-05: every startup and every
 # 3-hour update check in a git checkout).
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_NO_WINDOW = NO_WINDOW
 
 
 def _git(*args: str) -> subprocess.CompletedProcess:

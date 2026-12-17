@@ -1,17 +1,15 @@
 """client/speech.py — local playback only: no API calls, no keys.
 
 Ported from root ``speech.py`` per the approved plan's file-move table -
-``AudioOut``/``play()``/the WAV helpers stay client-side permanently,
+``AudioOut``/the WAV helpers stay client-side permanently,
 unchanged in logic. Everything that used to call ElevenLabs/Scribe
 directly (``synthesize()``, ``TtsStream``, ``transcribe()``,
 ``load_keyterms()``) now lives server-side (``server/speech.py``) - this
 process only ever receives PCM bytes over the wire (``client/net.py``)
-and writes them to the speaker, or plays a cached fixed-line MP3.
+and writes them to the speaker.
 """
 from __future__ import annotations
 
-import subprocess
-import sys
 import threading
 import time
 import wave
@@ -186,26 +184,3 @@ class AudioOut:
         if self.first_write_at is not None and not self._spoke_ended:
             self._spoke_ended = True
             _notify_speaking(False)
-
-
-def play(path: Path) -> None:
-    """Play the mp3 out loud. Never fatal - the file is on disk regardless."""
-    try:
-        from playsound3 import playsound
-
-        playsound(str(path))
-        return
-    except Exception:
-        pass  # fall through to an OS-level player
-
-    try:
-        if sys.platform.startswith("win"):
-            import os
-
-            os.startfile(str(path))  # type: ignore[attr-defined]  # Windows only
-        elif sys.platform == "darwin":
-            subprocess.run(["afplay", str(path)], check=False)
-        else:
-            subprocess.run(["xdg-open", str(path)], check=False)
-    except Exception as exc:  # noqa: BLE001
-        print(f"  (não consegui tocar o áudio automaticamente: {exc})")
