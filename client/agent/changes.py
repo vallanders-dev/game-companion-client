@@ -27,7 +27,8 @@ from pathlib import Path
 
 from client import mod_install
 from client.agent import pc_read
-from client.agent.journal import OLD_DIR, Journal, Refused
+from client.agent.journal import OLD_DIR, Journal, Refused, TaskFailed, _abort
+from client.agent.journal import rolls_back as _rolls_back
 
 FOLDERS = mod_install.FOLDERS
 RAM_MIN_GB, RAM_MAX_GB = 2, 8
@@ -37,45 +38,9 @@ LAUNCHER_DEFAULT_ARGS = ("-Xmx{gb}G -XX:+UnlockExperimentalVMOptions -XX:+UseG1G
 _FILENAME_RE = re.compile(r"^[\w.+\-()\[\] ]{1,128}\.(?:jar|zip|jar\.disabled)$")
 
 
-class TaskFailed(Exception):
-    """A change step failed (a locked jar, the antivirus, a disk error, a bad Modrinth reply) and the
-    WHOLE task was rolled back before this was raised. `rollback["complete"]` False = some of it
-    could not go back: the player must not hear "seu jogo tá igual a antes"."""
-    kind = "failed"
-
-    def __init__(self, title: str, rollback: dict):
-        super().__init__(title)
-        self.title = title
-        self.rollback = rollback
-
-    @property
-    def complete(self) -> bool:
-        return bool(self.rollback.get("complete", not self.rollback.get("problems")))
-
-
 class NetworkDown(TaskFailed):
     """A download or the Modrinth lookup failed (the internet dropped); task rolled back."""
     kind = "network"
-
-
-def _abort(j: Journal, cls: type, title: str, err: BaseException):
-    raise cls(title, j.rollback()) from err
-
-
-def _rolls_back(fn):
-    """A change tool that leaves no half task: Refused (nothing done by this step) and TaskFailed pass
-    through; any other failure rolls the whole task back and becomes TaskFailed."""
-    import functools
-
-    @functools.wraps(fn)
-    def wrapper(j: Journal, *args, **kwargs):
-        try:
-            return fn(j, *args, **kwargs)
-        except (Refused, TaskFailed):
-            raise
-        except Exception as err:  # noqa: BLE001 - locked file, antivirus, disk full, a bad reply...
-            _abort(j, TaskFailed, fn.__name__, err)
-    return wrapper
 
 
 # --------------------------------------------------------------------------- install
@@ -326,5 +291,26 @@ def _default_args(launcher_dir: Path, prof: dict, gb: int) -> str:
     return " ".join(f"-Xmx{gb}G" if a.startswith("-Xmx") else a for a in args)
 
 
+# --------------------------------------------------------------------------- repair_version
+
+@_rolls_back
+def repair_version(j: Journal) -> dict:
+    """The Fabric version file TLauncher rewrote, put back so the official launcher reads it (the one the player used
+    last). Found and checked again here, whatever the server says; Desfazer brings the old bytes back."""
+    j.guard()
+    ldir = j.roots["launcher"]
+    profiles = pc_read.read_profiles(ldir)
+    for p in profiles:
+        p["resolved"] = pc_read.resolve_version_id(ldir, p)
+    if not pc_read.launcher_clash(ldir, profiles):
+        raise Refused("repair_version", "no clash")
+    vid = profiles[0]["resolved"]
+    doc = pc_read.clean_version(ldir, vid)
+    if doc is None:
+        raise Refused("repair_version", "not as expected")
+    j.write_file("launcher", f"versions/{vid}/{vid}.json", json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8"))
+    return {"ok": True, "tool": "repair_version"}
+
+
 CHANGE_TOOLS = {"install": install, "set_aside": set_aside, "set_option": set_option,
-                "set_launcher_ram": set_launcher_ram}
+                "set_launcher_ram": set_launcher_ram, "repair_version": repair_version}

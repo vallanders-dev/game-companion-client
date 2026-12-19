@@ -30,6 +30,11 @@ import re
 import threading
 from pathlib import Path
 
+# Downloads at once (Zoy's log, 2026-12-19): one by one, a new TLS connection each, a far
+# player waited 18 s for 16 icons before the first layer picture, then 2 s per picture,
+# and every layer not yet here showed the old grid. A few at a time, pictures first.
+FETCH_WORKERS = 4
+
 _ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 _GUIDE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _SHOT_RE = re.compile(r"^(front|side|back|layer_[1-9][0-9]?)$")
@@ -131,16 +136,29 @@ def icons_fetch(session, ids: list[str], directory: Path | None = None, per_icon
     out: dict[str, str] = {}
     if session is None:
         return out
-    for bid in ids:
-        if not _ID_RE.match(str(bid or "")):
-            continue
+
+    def one(bid: str) -> None:
         try:
             data = session.build_icon(bid, timeout=per_icon_timeout)
         except Exception:  # noqa: BLE001 - offline, 404, slow
-            continue
+            return
         if remember_icon(bid, data, directory):
             out[bid] = base64.b64encode(data).decode("ascii")
+
+    _in_parallel(one, [b for b in ids if _ID_RE.match(str(b or ""))])
     return out
+
+
+def _in_parallel(work, items: list, still_wanted=None) -> None:
+    """`work(item)` for every item, FETCH_WORKERS at a time, started in list
+    order (the first ones land first). `still_wanted()` False: nothing new starts."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not items:
+        return
+    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(items)), thread_name_prefix="build-asset") as pool:
+        for item in items:
+            pool.submit(lambda i=item: None if (still_wanted is not None and not still_wanted()) else work(i))
 
 
 # ---- shots ------------------------------------------------------------------
@@ -204,31 +222,33 @@ def shot_names(available: dict | None, layers: int) -> list[str]:
     return [n for n in names if _SHOT_RE.match(n)]
 
 
-def shots_fetch(session, guide_id: str, names: list[str], on_each=None, per_shot_timeout: float = 6.0,
-                still_wanted=None) -> dict[str, str]:
-    """Fetches the shots not yet here (session.build_shot), one by one, and
-    calls `on_each(name, base64)` as each lands - so layer 2 is on the pane
-    before layer 8 has arrived. `still_wanted()` False stops the run (the
+def shots_fetch(session, guide_id: str, names: list[str], on_each=None, per_shot_timeout: float = 10.0,
+                still_wanted=None, on_fail=None) -> dict[str, str]:
+    """Fetches the shots not yet here (session.build_shot), FETCH_WORKERS at
+    a time in `names` order, and calls `on_each(name, base64)` as each lands
+    (from a worker thread) - so layer 2 is on the pane before layer 8 has
+    arrived. `on_fail(name)`: that one will not come (offline, 404, slow) -
+    the pane stops waiting for it. `still_wanted()` False stops the run (the
     guide closed meanwhile). Returns {name: base64} of the ones that came."""
     out: dict[str, str] = {}
     if session is None or not isinstance(guide_id, str) or not _GUIDE_RE.match(guide_id):
         return out
-    for name in names:
-        if still_wanted is not None and not still_wanted():
-            break
-        if not _SHOT_RE.match(str(name or "")):
-            continue
-        if shot_cached(guide_id, name) is not None:
-            continue
+
+    def one(name: str) -> None:
         try:
             data = session.build_shot(guide_id, name, timeout=per_shot_timeout)
         except Exception:  # noqa: BLE001 - offline, 404 (no such shot), slow: the grid stands in
-            continue
-        if remember_shot(guide_id, name, data):
+            data = None
+        if data is not None and remember_shot(guide_id, name, data):
             b64 = base64.b64encode(bytes(data)).decode("ascii")
             out[name] = b64
             if on_each is not None:
                 on_each(name, b64)
+        elif on_fail is not None:
+            on_fail(name)
+
+    todo = [n for n in names if _SHOT_RE.match(str(n or "")) and shot_cached(guide_id, n) is None]
+    _in_parallel(one, todo, still_wanted)
     return out
 
 

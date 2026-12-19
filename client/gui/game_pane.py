@@ -72,7 +72,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QWidget
 
 from client import video_player
@@ -154,6 +154,7 @@ STYLE_MAX = 8
 MAX_ITEMS = 12
 SPIN_STATES = ("ouvindo", "pensando", "pesquisando", "falando")
 
+MAX_ALTS = 4  # other search results a refused video gives way to (results first, 2026-12-18)
 _fullscreen_probe = None  # a test sets a callable; None asks Windows
 _told_fullscreen = False
 
@@ -500,9 +501,11 @@ class _ShotBox(QWidget):
         super().__init__()
         self.image = QImage()
         self._cache: list = [None, QSize()]
+        self.waiting = ""  # no picture yet but one is coming: this line on a soft box, never the old grid
 
-    def set_image(self, image: QImage | None) -> None:
+    def set_image(self, image: QImage | None, waiting: str = "") -> None:
         self.image = image if image is not None else QImage()
+        self.waiting = waiting if self.image.isNull() else ""
         self._cache = [None, QSize()]
         self.update()
 
@@ -511,6 +514,18 @@ class _ShotBox(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         if self.image.isNull():
+            if self.waiting:
+                p = QPainter(self)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(_alpha("#FFFFFF", 0.05))
+                p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+                p.setPen(QColor(TEXT_2))
+                f = p.font()
+                f.setPixelSize(12)
+                p.setFont(f)
+                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.waiting)
+                p.end()
             return
         p = QPainter(self)
         paint_fitted(p, self.image, self.rect(), self._cache)
@@ -546,18 +561,20 @@ class _GuideView(QWidget):
         self._fit_grid()
 
     def set_layer(self, layer: int, materials: list[dict], hint: str, animate: bool,
-                  shot: QImage | None = None) -> None:
+                  shot: QImage | None = None, waiting: str = "") -> None:
         self.grid.set_layer(layer, animate)
         self._mats = list(materials)
         self.materials.set_materials(self._mats, self._colors)
         self.hint.setText(hint)
         self.hint.setVisible(bool(hint))
-        self.set_shot(shot)
+        self.set_shot(shot, waiting)
 
-    def set_shot(self, shot: QImage | None) -> None:
-        """The step's screenshot takes the grid's place while there is one."""
-        self.shot.set_image(shot)
-        has = not self.shot.image.isNull()
+    def set_shot(self, shot: QImage | None, waiting: str = "") -> None:
+        """The step's screenshot takes the grid's place while there is one;
+        `waiting` (the server has it, it is on its way): a waiting box, not
+        the grid (owner 2026-12-19). The grid only when no picture will come."""
+        self.shot.set_image(shot, waiting)
+        has = not self.shot.image.isNull() or bool(self.shot.waiting)
         self.shot.setVisible(has)
         self.grid.setVisible(not has)
         self._place()
@@ -565,6 +582,11 @@ class _GuideView(QWidget):
     @property
     def has_shot(self) -> bool:
         return not self.shot.image.isNull()
+
+    @property
+    def shows_box(self) -> bool:
+        """The picture's box is up: a picture, or the wait for one."""
+        return self.has_shot or bool(self.shot.waiting)
 
     def _fit_grid(self) -> None:
         if self.build is None or self.width() < 40:
@@ -580,7 +602,7 @@ class _GuideView(QWidget):
         self._place()
 
     def _place(self) -> None:
-        if self.has_shot:
+        if self.shows_box:
             # the picture: up to 60% of the width, as tall as the pane allows, its own aspect
             sw = min(int(self.width() * 0.60), int(self.height() * self.shot.aspect()))
             sh = int(sw / self.shot.aspect())
@@ -601,6 +623,86 @@ class _GuideView(QWidget):
         self._fit_grid()
         self._place()
         super().resizeEvent(event)
+
+
+class _GalleryView(QWidget):
+    """The builds' list as pictures (owner 2026-12-19, Zoy's log): one build
+    at a time, its finished picture filling the pane edge to edge (the header
+    floats on it, as on a picture), its name big on a band at the bottom so it
+    can be read and said ("quero a casa de cerejeira"), how to pick in small.
+    The pane's arrows move; a click on the picture picks it."""
+    picked = Signal()
+
+    NAME_H = 28
+    HINT_H = 16
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.image = QImage()
+        self._cache: list = [None, QSize()]
+        self.waiting = ""
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.name = _label(size=19, weight=700, color=TEXT)
+        self.name.setParent(self)
+        self.name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint = _label(size=11, color=TEXT_2)
+        self.hint.setParent(self)
+        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._name_text = ""
+
+    def set_build(self, name: str, image: QImage | None, waiting: str, hint: str) -> None:
+        self.image = image if image is not None else QImage()
+        self.waiting = waiting if self.image.isNull() else ""
+        self._cache = [None, QSize()]
+        self._name_text = name[:1].upper() + name[1:]
+        self.hint.setText(hint)
+        self._place()
+        self.update()
+
+    def band_rect(self) -> QRect:
+        h = self.NAME_H + self.HINT_H + PAD + 6
+        return QRect(0, self.height() - h, self.width(), h)
+
+    def _place(self) -> None:
+        band = self.band_rect()
+        self.name.setGeometry(PAD, band.y() + 4, max(20, self.width() - 2 * PAD), self.NAME_H)
+        _elide(self.name, self._name_text)
+        self.hint.setGeometry(PAD, band.y() + 4 + self.NAME_H, max(20, self.width() - 2 * PAD), self.HINT_H)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self.image.isNull():
+            self.picked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        self._place()
+        super().resizeEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.image.isNull():
+            paint_cover(p, self.image, self.rect(), self._cache, RADIUS)
+        elif self.waiting:
+            p.setPen(QColor(TEXT_2))
+            f = p.font()
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.drawText(self.rect().adjusted(PAD, FIT_TOP, -PAD, -self.band_rect().height()),
+                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.waiting)
+        # the band under the name: dark enough to read white text on any picture
+        band = self.band_rect()
+        grad = QLinearGradient(0, band.y() - 18, 0, band.bottom())
+        grad.setColorAt(0.0, _alpha("#000000", 0.0))
+        grad.setColorAt(0.35, _alpha("#000000", 0.62))
+        grad.setColorAt(1.0, _alpha("#000000", 0.78))
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(self.rect()), RADIUS, RADIUS)
+        p.setClipPath(path)
+        p.fillRect(QRect(0, band.y() - 18, self.width(), band.height() + 18), QBrush(grad))
+        p.end()
 
 
 # --------------------------------------------------------------------------- #
@@ -766,11 +868,14 @@ class _VideoView(QWidget):
     play_toggled = Signal()
     open_link = Signal()
     sign_in = Signal()
+    close_sign_in = Signal()  # the same button while the sign-in window is up
     mouse = Signal(str, float, float)  # down / up / move over the screen, as fractions of it
 
     def __init__(self) -> None:
         super().__init__()
         self.message = ""
+        self.lang = "pt"
+        self.closes = False  # what `sign` does: closes YouTube's window, or opens it
         self.forwarding = False  # the video is on the screen: its clicks go to YouTube's page
         self.setMouseTracking(True)  # YouTube shows its controls when the mouse moves over it
         self.grip_left = False  # the pane's resize corner is bottom-left (the controls start after it)
@@ -791,19 +896,20 @@ class _VideoView(QWidget):
         # YouTube wants an account: on the dark plate under the line, only while no video shows
         self.sign = _TextButton("")
         self.sign.setParent(self)
-        self.sign.clicked.connect(lambda *_: self.sign_in.emit())
+        self.sign.clicked.connect(lambda *_: (self.close_sign_in if self.closes else self.sign_in).emit())
         self.sign.hide()
 
     def set_texts(self, lang: str) -> None:
+        self.lang = lang
         self.back.setToolTip(ui(lang, "pane_video_back"))
         self.fwd.setToolTip(ui(lang, "pane_video_fwd"))
         self.play.setToolTip(ui(lang, "pane_video_play"))
         self.pause.setToolTip(ui(lang, "pane_video_pause"))
         self.link.setToolTip(ui(lang, "pane_video_open"))
-        self.sign.setText(ui(lang, "pane_video_signin_btn"))
         self._place_sign()
 
     def _place_sign(self) -> None:
+        self.sign.setText(ui(self.lang, "pane_video_signing_btn" if self.closes else "pane_video_signin_btn"))
         self.sign.adjustSize()
         r = self.screen_rect()
         self.sign.move(r.center().x() - self.sign.width() // 2, min(r.bottom() - BTN - 10, r.center().y() + 34))
@@ -838,11 +944,18 @@ class _VideoView(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         self._forward("move", event)
 
-    def set_status(self, snap: "video_player.Snapshot", message: str) -> None:
+    def set_status(self, snap: "video_player.Snapshot", message: str, sign_in_up: bool = False) -> None:
         playing = snap.playing
         self.play.setVisible(not playing)
         self.pause.setVisible(playing)
-        self.sign.setVisible(snap.status == "blocked" and snap.error == "signin")
+        closes = snap.error == "signing" and sign_in_up
+        if closes != self.closes:
+            self.closes = closes
+            self._place_sign()
+        shown = snap.status == "blocked" and (snap.error == "signin" or closes)
+        if shown == self.sign.isHidden():
+            self.sign.setVisible(shown)
+            self.update()  # the line moves up for its button
         self.time.setText(f"{fmt_time(snap.time)} / {fmt_time(snap.duration)}" if snap.duration else "")
         if message != self.message:
             self.message = message
@@ -893,6 +1006,8 @@ class GamePane(QWidget):
     state_changed = Signal(dict)            # what the next turn_start.visual should say (ui_process -> main.py)
     guide_step = Signal(int)                # back / next clicked here: the window's GuideKeeper (the keeper) moves
     guide_close_requested = Signal()        # the X on a guide: the keeper closes it everywhere
+    guide_pick = Signal(str)                # a build clicked in the gallery: the keeper asks main.py to open it
+    guide_reopen = Signal(dict)             # the orb put a closed guide / gallery back: a `guide` message, as main.py's
     visual_shown = Signal(dict, object)     # (item meta, QImage): the chat mirrors it
     hidden_by_fullscreen = Signal()         # opened under exclusive fullscreen: say so (once per run)
     song_result = Signal(dict)              # how "play X" went: {"n", "status"} (ui_process -> main.py)
@@ -925,6 +1040,13 @@ class GamePane(QWidget):
         self.guide_build: dict | None = None
         self.materials_by_layer: list[list[dict]] = []
         self.hints: list[str] = []
+        self.shots_coming: set[str] = set()  # the open build's shots the server has and that are not here yet
+        # the builds' list as pictures (`list` message; owner 2026-12-19)
+        self.gallery: list[dict] = []
+        self.gallery_index = 0
+        # what the X (or "fecha") took away: a plain click on the orb puts it back as it was
+        self._last_closed: dict | None = None
+        self._gallery_missing: set[str] = set()  # builds whose finished picture will not come
         self.coach = hints_mod.Hints(store_dir if store_dir is not None else pane_store.default_dir())
         # the pictures
         self.items: list[dict] = []
@@ -1020,11 +1142,15 @@ class GamePane(QWidget):
         self.pages.addWidget(self.guide_view)
         self.pages.addWidget(self.image_view)
         self.pages.addWidget(self.video_view)
+        self.gallery_view = _GalleryView()
+        self.pages.addWidget(self.gallery_view)
+        self.gallery_view.picked.connect(self._gallery_pick)
         self.video_view.seek.connect(lambda s: self.video_command({"op": "seek", "seconds": s}))
         self.video_view.play_toggled.connect(self._toggle_play)
         self.video_view.open_link.connect(self._video_in_browser)
         self.video_view.mouse.connect(self._video_mouse)
         self.video_view.sign_in.connect(lambda: self.player.sign_in())
+        self.video_view.close_sign_in.connect(lambda: self.player.close_sign_in())
         self.ripple = _RippleLayer(self.body)
         self.body.hide()
 
@@ -1091,6 +1217,8 @@ class GamePane(QWidget):
             self._show_guide_layer(animate=False)
         elif self.kind == "image" and self.items:
             self._show_image(mirror=False)
+        elif self.kind == "gallery" and self.gallery:
+            self._show_gallery()
 
     def _texts(self) -> None:
         self.video_view.set_texts(self.lang)
@@ -1171,6 +1299,16 @@ class GamePane(QWidget):
         }
         if self.guide_id:
             out["guide"] = {"id": self.guide_id, "layer": self.guide_layer}
+        if self.kind == "gallery" and self.gallery:
+            shown = self.gallery[self.gallery_index]
+            out["title"] = str(shown.get("name") or "")
+            # the one on screen ("quero essa") and the pictures main.py fetches next
+            i = self.gallery_index
+            out["gallery"] = {"shown": str(shown.get("id") or ""),
+                              "want": [str(b.get("id") or "") for b in self.gallery[i:i + 4]],
+                              # its neighbours: "próxima" / "anterior" by voice ("" = the end)
+                              "next": str(self.gallery[i + 1].get("id") or "") if i + 1 < len(self.gallery) else "",
+                              "prev": str(self.gallery[i - 1].get("id") or "") if i > 0 else ""}
         if self.folded and self.kind in ("image", "video"):
             out["folded_kind"] = self.kind  # what "mostra de novo" brings back
         if self.kind == "video" and self.video is not None:
@@ -1219,6 +1357,10 @@ class GamePane(QWidget):
             self.guide_layer = max(1, min(int(msg.get("layer") or 1), self.guide_total))
             if not self.materials_by_layer and isinstance(msg.get("materials"), list):
                 self.materials_by_layer = [list(msg["materials"])] * self.guide_total
+            shots = msg.get("shots") if isinstance(msg.get("shots"), dict) else {}
+            self.shots_coming = {f"layer_{n}" for n in (shots.get("layers") or []) if isinstance(n, int)
+                                 and ASSETS.layer_shot(self.guide_id, n) is None}
+            self.gallery, self.gallery_index = [], 0
             self._leave_video()
             self.kind = "guide"
             self.folded = False
@@ -1238,14 +1380,84 @@ class GamePane(QWidget):
         elif action == "close":
             if self.guide_build is not None:
                 self.follow_guide("", 0, False)
+        elif action in ("step", "gallery") and self.kind == "gallery" and self.gallery:
+            # the gallery by voice (owner 2026-12-19): "step" = a lone word heard on this PC,
+            # "gallery" = the server's "mostra a próxima", naming the build it said
+            ids = [str(b.get("id") or "") for b in self.gallery]
+            gid = str(msg.get("id") or "")
+            try:
+                delta = 1 if int(msg.get("delta") or 0) > 0 else -1
+            except (TypeError, ValueError):
+                delta = 0
+            target = ids.index(gid) if action == "gallery" and gid in ids else self.gallery_index + delta
+            if target != self.gallery_index and 0 <= target < len(self.gallery):
+                self.gallery_index = target
+                self._show_gallery()
+                self._emit_state()
+            if spoken:
+                self.pulse()
+        elif action == "list":
+            builds = [b for b in (msg.get("builds") or []) if isinstance(b, dict) and b.get("id")]
+            if not builds or self.kind == "video":  # a video keeps the glass; the chat's card has the list
+                return
+            self.gallery = builds
+            try:
+                self.gallery_index = max(0, min(int(msg.get("index") or 0), len(builds) - 1))  # a put-back gallery
+            except (TypeError, ValueError):
+                self.gallery_index = 0
+            self.kind = "gallery"
+            self.folded = False
+            self._show_gallery()
+            self._open(animate=True)
+            if spoken:
+                self.pulse()
+            self._emit_state()
+
+    # ---- the gallery (the builds' list as pictures) ---------------------------
+    def _show_gallery(self) -> None:
+        L = self.lang
+        b = self.gallery[self.gallery_index]
+        gid = str(b.get("id") or "")
+        raw = ASSETS.shot_bytes(gid, "front")
+        image = QImage.fromData(raw) if raw else None
+        if image is not None and image.isNull():
+            image = None
+        coming = b.get("front", True) is not False and gid not in self._gallery_missing
+        self.gallery_view.set_build(str(b.get("name") or gid), image, ui(L, "pane_gallery_loading") if coming else
+                                    ui(L, "pane_gallery_nopic"), ui(L, "pane_gallery_hint"))
+        self._set_caps(ui(L, "pane_gallery_caps") + " · " + ui(L, "pane_of", n=self.gallery_index + 1, m=len(self.gallery)))
+        _elide(self.title, ui(L, "pane_gallery_title"))
+        self.number.setText("")
+        many = len(self.gallery) > 1
+        self.btn_prev.setVisible(many)
+        self.btn_next.setVisible(many)
+        self.nav.setVisible(many)
+        self.btn_prev.setEnabled(self.gallery_index > 0)
+        self.btn_next.setEnabled(self.gallery_index < len(self.gallery) - 1)
+        self.btn_pin.hide()
+        self.pages.setCurrentWidget(self.gallery_view)
+        self._place_content()
+
+    def _gallery_pick(self) -> None:
+        if self.kind == "gallery" and self.gallery:
+            self.guide_pick.emit(str(self.gallery[self.gallery_index].get("id") or ""))
 
     def follow_guide(self, guide_id: str, layer: int, listing: bool) -> None:
         """The keeper's `state_changed`: the same build and layer here. An
         empty id = the guide closed (the window's Esc, the last layer done,
         the X here): this pane closes too when it was showing the guide."""
         if not guide_id:
+            if self.kind == "gallery" and not listing and self.gallery:
+                # the list closed (the window's Esc, a build picked elsewhere and failed): the gallery goes too
+                self._remember_closed()
+                self.gallery, self.gallery_index, self.kind = [], 0, None
+                self._close(animate=True)
+                self._emit_state()
+                return
             if self.guide_build is None:
                 return
+            if self.kind == "guide":
+                self._remember_closed()  # the X here, "fecha", the window's Esc: the orb can put it back
             self.guide_id, self.guide_build, self.guide_layer, self.guide_total = None, None, 0, 0
             self.materials_by_layer, self.hints = [], []
             if self.kind == "guide":
@@ -1271,7 +1483,9 @@ class GamePane(QWidget):
         L, n, total = self.lang, self.guide_layer, self.guide_total
         materials = self.materials_by_layer[n - 1] if n - 1 < len(self.materials_by_layer) else []
         hint = self.hints[n - 1] if n - 1 < len(self.hints) else ""
-        self.guide_view.set_layer(n, materials, hint, animate and self.is_open, ASSETS.layer_shot(self.guide_id, n))
+        shot = ASSETS.layer_shot(self.guide_id, n)
+        waiting = ui(L, "pane_shot_loading") if shot is None and f"layer_{n}" in self.shots_coming else ""
+        self.guide_view.set_layer(n, materials, hint, animate and self.is_open, shot, waiting)
         self._set_caps(ui(L, "guide_caps"))
         _elide(self.title, self.guide_name)
         self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:22px; font-weight:600;"
@@ -1293,12 +1507,22 @@ class GamePane(QWidget):
         screen gains its screenshot when it just arrived."""
         ASSETS.put_icons(msg.get("icons") if isinstance(msg.get("icons"), dict) else {})
         gid = str(msg.get("id") or "")
-        ASSETS.put_shots(gid, msg.get("shots") if isinstance(msg.get("shots"), dict) else {})
+        got = msg.get("shots") if isinstance(msg.get("shots"), dict) else {}
+        ASSETS.put_shots(gid, got)
+        missing = [m for m in (msg.get("missing") or []) if isinstance(m, str)]
+        if "front" in missing:
+            self._gallery_missing.add(gid)
+        if gid == self.guide_id:
+            self.shots_coming -= set(got) | set(missing)
+        if self.kind == "gallery" and self.gallery and gid == str(self.gallery[self.gallery_index].get("id") or "") \
+                and ("front" in got or "front" in missing):
+            self._show_gallery()
+            return
         if self.kind != "guide" or self.guide_build is None or gid != self.guide_id or self.guide_view.has_shot:
             return
-        shot = ASSETS.layer_shot(self.guide_id, self.guide_layer)
-        if shot is not None:
-            self.guide_view.set_shot(shot)
+        name = f"layer_{self.guide_layer}"
+        if name in got or name in missing:
+            self._show_guide_layer(animate=False)
 
     def show_finished(self, guide_id: str, name: str) -> None:
         """The keeper's `finished` (the last layer done): the finished build's
@@ -1525,6 +1749,11 @@ class GamePane(QWidget):
             raw = msg.get("video") if isinstance(msg.get("video"), dict) else None
             item = self.video_item(str(raw.get("url") or ""), str(raw.get("title") or ""),
                                    raw.get("aspect")) if raw else None
+            if item is not None:
+                # the next search results (server, 2026-12-18): a refused video gives way to them, silently
+                alts = [self.video_item(str(a.get("url") or ""), str(a.get("title") or ""), a.get("aspect"))
+                        for a in (raw.get("alts") if isinstance(raw.get("alts"), list) else []) if isinstance(a, dict)]
+                item["alts"] = [a for a in alts if a is not None and a["id"] != item["id"]][:MAX_ALTS]
             item = item or self.last_video
             if item is None:
                 return False
@@ -1604,13 +1833,33 @@ class GamePane(QWidget):
             return ui(self.lang, "pane_song_loading" if song else "pane_video_loading")
         return ""
 
+    def _next_alt(self, snap: "video_player.Snapshot") -> bool:
+        """Results first (owner, 2026-12-18): a video YouTube refused here, or that failed before it ever played,
+        gives way to the next search result, with no word to the gamer; the line comes only when none plays.
+        Not for a sign-in wall (the next one would hit it too) nor a song (client/music.py has its own)."""
+        v = self.video
+        if (v is None or v.get("song") or v.get("played") or snap.video_id != v["id"]
+                or not (snap.status == "error" or (snap.status == "blocked" and snap.error not in ("signin", "signing")))):
+            return False
+        alts = list(v.get("alts") or [])
+        if not alts:
+            return False
+        nxt = {**alts.pop(0), "alts": alts}
+        print(f"[pane] o YouTube não tocou um vídeo aqui ({snap.error or snap.status}): o próximo resultado", flush=True)
+        self.play_video(nxt)
+        return True
+
     def _video_tick(self) -> None:
         if self.video is None:
             self._vtimer.stop()
             return
         snap = self.player.snapshot()
+        if snap.playing and snap.video_id == self.video["id"]:
+            self.video["played"] = True
+        if self._next_alt(snap):
+            return
         self._video_status = snap
-        self.video_view.set_status(snap, self._video_message(snap))
+        self.video_view.set_status(snap, self._video_message(snap), self.player.sign_in_up())
         self._sync_video_window()
         self._watch_song(snap)
         signing = self.player.youtube_state() in ("signing", "closing")
@@ -1735,6 +1984,14 @@ class GamePane(QWidget):
 
     def _nav(self, delta: int, emit: bool = True) -> None:
         self._linger = None
+        if self.kind == "gallery":
+            target = self.gallery_index + delta
+            if 0 <= target < len(self.gallery):
+                self.gallery_index = target
+                self._show_gallery()
+                if emit:
+                    self._emit_state()
+            return
         if self.kind == "guide":
             self.guide_step.emit(delta)  # the keeper moves; follow_guide() brings it here
             return
@@ -1792,6 +2049,8 @@ class GamePane(QWidget):
             self._show_image(mirror=False)
         elif self.kind == "video" and self.video is not None:
             self._show_video()
+        elif self.kind == "gallery" and self.gallery:
+            self._show_gallery()
         else:
             return
         self._open(animate=True)
@@ -1799,9 +2058,44 @@ class GamePane(QWidget):
             self._emit_state()
 
     def orb_clicked(self) -> None:
-        """A plain click on the in-game orb: a folded pane comes back."""
-        if self.folded and not self.is_open:
+        """A plain click on the in-game orb: a folded pane comes back; a closed
+        one (the X, "fecha" - Zoy closed it by mistake and could not get it
+        back, owner 2026-12-19) comes back exactly as it was: the same build
+        at the same layer, the same picture, the same gallery page."""
+        if self.is_open:
+            return
+        if self.folded:
             self.unfold()
+            return
+        last, self._last_closed = self._last_closed, None
+        if last is None:
+            return
+        if last["kind"] == "guide":
+            self.guide_reopen.emit(last["msg"])  # through ui_process: this pane, the keeper and main.py, as a click-open
+        elif last["kind"] == "gallery":
+            self.guide_reopen.emit({"action": "list", "command": "click", "builds": last["builds"], "index": last["index"]})
+        elif last["kind"] == "image" and last["items"]:
+            self.items, self.images, self.index = last["items"], last["images"], last["index"]
+            self.query, self.style = last["query"], last["style"]
+            self.kind = "image"
+            self.folded = False
+            self._show_image(mirror=False)
+            self._open(animate=True)
+            self._emit_state()
+
+    def _remember_closed(self) -> None:
+        """What is on the glass now, kept for the orb's put-back."""
+        if self.kind == "guide" and self.guide_build is not None:
+            self._last_closed = {"kind": "guide", "msg": {
+                "action": "open", "command": "click", "id": self.guide_id, "name": self.guide_name,
+                "build": self.guide_build, "layers": self.guide_total, "layer": self.guide_layer,
+                "materials_by_layer": self.materials_by_layer, "hints": self.hints,
+                "shots": {"layers": sorted(int(n.removeprefix("layer_")) for n in self.shots_coming)}}}
+        elif self.kind == "gallery" and self.gallery:
+            self._last_closed = {"kind": "gallery", "builds": list(self.gallery), "index": self.gallery_index}
+        elif self.kind == "image" and self.items:
+            self._last_closed = {"kind": "image", "items": list(self.items), "images": list(self.images),
+                                 "index": self.index, "query": self.query, "style": list(self.style)}
 
     def close_pane(self, emit: bool = True) -> None:
         """The X (or "fecha"): a guide closes through its keeper (the window's
@@ -1823,6 +2117,11 @@ class GamePane(QWidget):
         elif self.kind == "guide" and self.guide_build is not None:
             self.guide_close_requested.emit()  # follow_guide("") closes the glass
             return
+        elif self.kind == "gallery":
+            self.guide_close_requested.emit()  # the keeper stops listing; follow_guide("") closes the glass
+            return
+        if self.kind == "image":
+            self._remember_closed()
         self.items, self.images, self.index, self.query, self.style = [], [], 0, "", []
         if self.pinned is not None:
             self.pinned = None
@@ -1901,7 +2200,7 @@ class GamePane(QWidget):
         inner = QRect(PAD, PAD, pane.width() - 2 * PAD, pane.height() - 2 * PAD)
         self.header.setGeometry(inner.x(), inner.y(), inner.width(), HEADER_H)
         self.row.activate()
-        on_picture = self.kind == "image"
+        on_picture = self.kind in ("image", "gallery")  # the gallery's picture fills the pane too
         self.titles.plate, self.titles.right = on_picture, self.side == "right"
         inset = PLATE_PAD if on_picture else 0
         tw, th = self.titles.width() - 2 * inset, self.titles.height()
@@ -1910,6 +2209,7 @@ class GamePane(QWidget):
         self._fit_caps()
         _elide(self.title, self.guide_name if self.kind == "guide" else
                (self.video or {}).get("title", "") if self.kind == "video" else
+               ui(self.lang, "pane_gallery_title") if self.kind == "gallery" else
                (self.current_item() or {}).get("title", ""))
         if on_picture:  # the picture under everything, edge to edge; the header floats on it
             self.pages.setGeometry(self.body.rect())
@@ -1943,6 +2243,9 @@ class GamePane(QWidget):
     # ---- the morph ----------------------------------------------------------------
     def _open(self, animate: bool) -> None:
         global _told_fullscreen
+        # something else is on the glass now: an older closed screen is no longer
+        # "where it was" (a build closed, then a video closed: the orb brought the build back)
+        self._last_closed = None
         if self.is_open:
             self._place_content()
             return

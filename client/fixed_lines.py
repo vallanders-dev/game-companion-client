@@ -65,7 +65,7 @@ TEXTS: dict[str, dict[str, str]] = {
         # The in-game pane opened while the game owns the display in exclusive
         # fullscreen, where no window can show over it (client/gui/game_pane.py,
         # 2026-11-24). Said once per run, instead of failing silently.
-        "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar o painel "
+        "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar a minha janela "
                            "por cima dele. Em janela ou tela cheia sem bordas ele aparece.",
         # A second copy of the client (both would hear every key press and
         # answer twice - seen with the first tester).
@@ -96,7 +96,7 @@ TEXTS: dict[str, dict[str, str]] = {
                             "choosing Run as administrator.",
         "web_search": "Let me look that up real quick.",
         "web_search_still": "Almost there, just a moment.",
-        "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show the panel over it. "
+        "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show my window over it. "
                            "In windowed or borderless fullscreen it shows up.",
         "already_running": "I'm already open in another window. Close that one before opening me again.",
         "task_install_done": "Done: the install is finished. The details are in the chat.",
@@ -126,7 +126,7 @@ TEXTS: dict[str, dict[str, str]] = {
                             "Ejecutar como administrador.",
         "web_search": "Déjame buscarlo rapidito.",
         "web_search_still": "Ya casi, un momento más.",
-        "pane_fullscreen": "El juego está en pantalla completa exclusiva, así que Windows no me deja mostrar el panel "
+        "pane_fullscreen": "El juego está en pantalla completa exclusiva, así que Windows no me deja mostrar mi ventana "
                            "encima. En ventana o pantalla completa sin bordes sí aparece.",
         "already_running": "Ya estoy abierto en otra ventana. Cierra esa antes de abrirme de nuevo.",
         "task_install_done": "Listo: terminé la instalación. Los detalles están en el chat.",

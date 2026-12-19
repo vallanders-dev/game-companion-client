@@ -17,7 +17,7 @@
   "closing_ack": "Beleza! Qualquer coisa, é só chamar.",
   "game_none": "Beleza, sem jogo então. Não pergunto mais.",
   "ack": "Oi?",
-  "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar o painel por cima dele. Em janela ou tela cheia sem bordas ele aparece.",
+  "pane_fullscreen": "O jogo está em tela cheia exclusiva, então o Windows não me deixa mostrar a minha janela por cima dele. Em janela ou tela cheia sem bordas ele aparece.",
   "task_install_done": "Pronto: terminei a instalação. Os detalhes estão no chat.",
   "task_install_failed": "A instalação não deu certo. Deixei o motivo no chat.",
   "task_fabric_added": "Pronto: o perfil Fabric já está no seu launcher. É só abrir o jogo por ele.",

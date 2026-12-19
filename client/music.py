@@ -64,7 +64,8 @@ SERVICES = {"spotify": "spotify:", "spotify_web": "https://open.spotify.com/",
             "youtube_music": "https://music.youtube.com/"}
 SONG_URL = "https://music.youtube.com/watch?v="
 ACTION_TIMEOUT = 4.0   # one action, all told: the server waits 8 s for the answer
-SONG_TIMEOUT = 15.0    # a song: the browser opens, loads it and plays (the server waits 18 s)
+SONG_TIMEOUT = 22.5    # a song with its fallbacks (the server waits 26 s): the window, then the in-game player
+MAX_ALTS = 2           # other uploads of the song the in-game player tries when YouTube refuses one
 SONG_STARTS = 12.0     # ...of which waiting for it to play
 SONG_OTHER_NAME = 6.0  # playing this long after under a title we don't know (translated): it is the song
 SONG_HIDDEN = 3.5      # nothing playing this long after opening: the page may be hidden, so show it
@@ -977,7 +978,10 @@ class MusicControl:
         await asyncio.to_thread(self.backend.open, address)
         return ""
 
-    async def _play_song(self, video: str, expected: str) -> dict:
+    async def _play_song(self, video: str, expected: str, alts=()) -> dict:
+        """Results first (owner, 2026-12-18): the music window; nothing started there -> the in-game player; refused
+        there -> the song's other uploads. The gamer hears only what plays, or one line that nothing did."""
+        started = time.monotonic()
         media, windows = await self._look()
         before = {(m.app_id, plain(m.title)) for m in media}
         heard = [m for m in self._allowed(media, windows) if m.playing and rank(m, windows)]
@@ -988,16 +992,24 @@ class MusicControl:
             if own is not None and own["playing"]:
                 self.pane.command("pause")
             result = await self.window.play(video, expected)
-            if result is not None:
+            if result is not None and (result["status"] == "ok" or self.pane is None or not self.pane.available()):
                 self._last_app = self.window.app_id or self._last_app
                 return result
+            if result is not None:  # up, and no song started in it: it goes, or two could play
+                await asyncio.to_thread(_quietly, self.backend.music_close, await asyncio.to_thread(self.backend.music_windows))
         if self.pane is not None and self.pane.available():
             # in the in-game pane: nothing of the player's comes over the game. Refused there, it is said,
             # with the link in the pane; a browser would pause the game to show the same thing
-            status = await asyncio.to_thread(self.pane.play, video, expected)
-            if status in ("ok", "loading"):
-                self._last_app = OWN
-                return {"status": status, "title": expected, "artist": "", "playing": True}
+            status = "failed"
+            for vid, title in ((video, expected), *alts):
+                if time.monotonic() - started > SONG_TIMEOUT - 2.0:
+                    break
+                status = await asyncio.to_thread(self.pane.play, vid, title)
+                if status in ("ok", "loading"):
+                    self._last_app = OWN
+                    return {"status": status, "title": title, "artist": "", "playing": True}
+                if status == "signin":
+                    break  # YouTube's wall is this profile's: another upload meets it too
             for m in heard:
                 await self.backend.command(m, "resume")
             return {"status": status}
@@ -1073,17 +1085,17 @@ class MusicControl:
         return {"active": self._active}
 
     # -- an action from the server -----------------------------------------------------
-    def run(self, op, arg="", named=False, title="") -> dict:
+    def run(self, op, arg="", named=False, title="", alts=None) -> dict:
         """Does one action; the `music_result` to send back. Never raises. `named`: the
-        player's words said music; `title`: the video's, for a song."""
+        player's words said music; `title`: the video's, for a song; `alts`: other uploads of it."""
         try:
             return self._run(op if isinstance(op, str) else "", arg if isinstance(arg, str) else "",
-                             named is True, title if isinstance(title, str) else "")
+                             named is True, title if isinstance(title, str) else "", alts)
         except Exception as exc:  # noqa: BLE001 - the player hears "não consegui"
             print(f"  (música: {type(exc).__name__})", flush=True)
             return {"status": "failed"}
 
-    def _run(self, op: str, arg: str, named: bool = False, title: str = "") -> dict:
+    def _run(self, op: str, arg: str, named: bool = False, title: str = "", alts=None) -> dict:
         if op not in OPS:
             return {"status": "failed"}
         if op == "open":
@@ -1091,7 +1103,7 @@ class MusicControl:
         if op == "playlist":
             return self._playlist(arg)
         if op == "song":
-            return self._song(arg, title)
+            return self._song(arg, title, alts)
         if op == "spotify_search":
             return self._spotify_search(arg)
         if op == "now":
@@ -1117,13 +1129,15 @@ class MusicControl:
         status = self._call(self._find_and(op, named), ACTION_TIMEOUT)
         return self._none() if status == "none" else {"status": status}
 
-    def _song(self, video: str, title: str) -> dict:
-        """Only an id ever comes from the server; the address is built here."""
+    def _song(self, video: str, title: str, alts=None) -> dict:
+        """Only ids ever come from the server; the addresses are built here."""
         from client.video_player import VIDEO_ID
 
         if not VIDEO_ID.fullmatch(video):
             return {"status": "failed"}
-        return self._call(self._play_song(video, title), SONG_TIMEOUT + LOOK_TIMEOUT)
+        more = [(str(a.get("id") or ""), str(a.get("title") or "")[:200]) for a in (alts if isinstance(alts, list) else [])
+                if isinstance(a, dict) and VIDEO_ID.fullmatch(str(a.get("id") or ""))][:MAX_ALTS]
+        return self._call(self._play_song(video, title, more), SONG_TIMEOUT + LOOK_TIMEOUT)
 
     def _spotify_search(self, words: str) -> dict:
         """Spotify plays nothing for a program without the player's login: its search, opened."""
@@ -1208,7 +1222,8 @@ class MusicControl:
 def result_message(turn_id: str, body: dict, control: "MusicControl | None") -> dict:
     """The answer to a `music` message: the action done, its number kept."""
     started = time.monotonic()
-    result = control.run(body.get("op"), body.get("arg"), body.get("named"), body.get("title")) if control is not None else {"status": "failed"}
+    result = control.run(body.get("op"), body.get("arg"), body.get("named"), body.get("title"), body.get("alts")) \
+        if control is not None else {"status": "failed"}
     if body.get("pane") is not True:  # a server from before 0.2.0's answers: the words it has
         if result["status"] == "starting":  # the title is the song asked for, not what is heard yet
             result.update(status="ok", title="")

@@ -35,6 +35,7 @@ import zipfile
 from pathlib import Path
 
 from client.agent import pc_read
+from client.agent.pc_base import _game_env, _spawn, close_game, log_since
 from client.proc import NO_WINDOW
 
 ANNOUNCE = {
@@ -47,7 +48,6 @@ FAIL_MARKS = pc_read._LOG_FAIL_MARKS
 OFFLINE_NAME = "Ombri"
 TIMEOUT_S = 240
 SETTLE_S = 10
-CLOSE_WAIT_S = 30
 _VAR_RE = re.compile(r"\$\{([a-zA-Z_]+)\}")
 
 
@@ -241,69 +241,36 @@ def build_command(game_dir: Path, launcher_dir: Path, version_id: str, natives_d
 
 # --------------------------------------------------------------------------- run, watch, close
 
-def _close_windows_of(pid: int) -> bool:
-    """WM_CLOSE to every top-level window of `pid` (the game saves and exits); False off Windows."""
+
+STORE_LAUNCHER = "Microsoft.4297127D64EC6_8wekyb3d8bbwe!Minecraft"  # the official launcher from the Store / app
+
+
+def _classic_launcher() -> Path | None:
+    for var in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(var)
+        if base and (Path(base) / "Minecraft Launcher" / "MinecraftLauncher.exe").is_file():
+            return Path(base) / "Minecraft Launcher" / "MinecraftLauncher.exe"
+    return None
+
+
+def open_launcher(popen=subprocess.Popen) -> bool:
+    """After a repair that passed: the official launcher opens for the gamer, on the profile they used last
+    (owner, 2026-12-18: "reopen it for the player"). Not the game itself: the launcher has no command to play
+    a profile, and Ombri never touches the gamer's account (impossible.md). False off Windows or with no launcher."""
     if sys.platform != "win32":
         return False
-    import ctypes
-    from ctypes import wintypes
-    user32 = ctypes.windll.user32
-    hit = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def each(hwnd, _lparam):
-        owner = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user32.IsWindowVisible(hwnd):
-            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            hit.append(hwnd)
-        return True
-
-    user32.EnumWindows(each, 0)
-    return bool(hit)
-
-
-def close_game(proc, wait_s: float = CLOSE_WAIT_S) -> str:
-    """"closed" (its window), "terminated" or "killed"; "gone" when it had already exited."""
-    if proc.poll() is not None:
-        return "gone"
-    if _close_windows_of(proc.pid):
-        try:
-            proc.wait(timeout=wait_s)
-            return "closed"
-        except subprocess.TimeoutExpired:
-            pass
-    proc.terminate()
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     try:
-        proc.wait(timeout=10)
-        return "terminated"
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=10)
-        return "killed"
-
-
-# client/gamepad.py sets these for Ombri's own process (a controller needs no window). Minecraft 26.3+ runs on SDL
-# too: with the "dummy" video driver inherited it can't open a window, and a good repair read as a failed one.
-_OWN_ENV = ("SDL_VIDEODRIVER", "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "PYGAME_HIDE_SUPPORT_PROMPT")
-
-
-def _game_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k.upper() not in _OWN_ENV}
-
-
-def _spawn(argv: list[str], cwd: Path):
-    return subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, env=_game_env())
-
-
-def _read_since(path: Path, start: float) -> str:
-    try:
-        if path.stat().st_mtime < start - 1:
-            return ""  # the previous run's log (the game rotates it on start)
-        return pc_read._tail_text(path)
+        if (local / "Packages" / STORE_LAUNCHER.split("!")[0]).is_dir():
+            popen(["explorer.exe", f"shell:AppsFolder\\{STORE_LAUNCHER}"], env=_game_env(), creationflags=NO_WINDOW)
+            return True
+        exe = _classic_launcher()
+        if exe is not None:
+            popen([str(exe)], cwd=str(exe.parent), env=_game_env(), creationflags=NO_WINDOW)
+            return True
     except OSError:
-        return ""
+        pass
+    return False
 
 
 def _new_crash_report(game_dir: Path, start: float) -> bool:
@@ -357,7 +324,7 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
         outcome = "timeout"
         try:
             while clock() - started < timeout_s:
-                text = _read_since(log, start_wall)
+                text = log_since(log, start_wall)
                 if any(m in text for m in FAIL_MARKS):
                     outcome = "mod_error" if ("Incompatible mod" in text or "Mod resolution" in text) else "crash"
                     break

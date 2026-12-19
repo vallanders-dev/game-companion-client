@@ -310,6 +310,38 @@ class AgentVoice:
         return stream.started
 
 
+class AskDue(threading.Event):
+    """Set when a line that asks the player something has been said: the mic then opens for the answer, with no F8
+    (owner, 2026-12-18). A trigger of the voice loop (client/capture.prompt_scene) through AgentSession.ask_due."""
+
+    FRESH_S = 10.0  # an older question never opens the mic by surprise
+
+    def __init__(self, clock=time.monotonic) -> None:
+        super().__init__()
+        self._clock, self.at = clock, 0.0
+
+    def set(self) -> None:
+        self.at = self._clock()
+        super().set()
+
+    def fresh(self) -> bool:
+        return self.is_set() and self._clock() - self.at < self.FRESH_S
+
+
+class AskTrigger:
+    """What the voice loop polls: pressed() once Ombri has finished asking."""
+    name = hotkey = "agent_ask"
+
+    def __init__(self, agent) -> None:
+        self._agent = agent
+
+    def pressed(self) -> bool:
+        return self._agent.ask_waiting()
+
+    def clear(self) -> None:
+        """Not a reset: a question is only removed by AgentSession.ask_taken()."""
+
+
 # ---- the socket ------------------------------------------------------------------------------------------------
 class SocketTap:
     """Wraps the session's WebSocket. recv() hands every `agent_*` text message to `sink` and goes on reading,
@@ -406,6 +438,9 @@ class AgentSession:
         self._clock = clock
         self._telemetry = telemetry or (lambda line: None)
         self._lock = threading.RLock()
+        self._ask: AskDue | None = None        # the question being said, or said and not listened for yet
+        self._undo_asked = 0.0                 # when "Quer que eu desfaça?" was said: only then is a "sim" its answer
+        self.ask_due = AskTrigger(self)
         self._send_lock = threading.Lock()
         self.card: CardModel | None = None
         self.journal = None
@@ -431,6 +466,26 @@ class AgentSession:
     def waiting_reply(self) -> bool:
         c = self.card
         return c is not None and c.phase == "plan"
+
+    # -- a question to the player: the mic opens for the answer (client/main.py) ---------------------
+    UNDO_ASK_S = 60.0
+
+    def undo_asked(self) -> bool:
+        """"Quer que eu desfaça?" was just asked and not answered yet."""
+        c = self.card
+        return (c is not None and c.phase == "result" and c.undo_offered and bool(self._undo_asked)
+                and self._clock() - self._undo_asked < self.UNDO_ASK_S)
+
+    def asking(self) -> bool:
+        return self.waiting_reply or self.undo_asked()
+
+    def ask_waiting(self) -> bool:
+        ask = self._ask
+        return ask is not None and ask.fresh() and self.asking()
+
+    def ask_taken(self) -> None:
+        """The mic is opening for it, or the player pressed a key first."""
+        self._ask = None
 
     def _note(self, what: str, **detail) -> None:
         self.events.append((self._clock(), what, detail))
@@ -499,13 +554,14 @@ class AgentSession:
         for s in self._streams.values():
             s.close()
 
-    def _say_line(self, key: str, text: str, msg: dict) -> None:
+    def _say_line(self, key: str, text: str, msg: dict, asks: bool = False) -> None:
         """The pitch or the result: with its audio when attached, else its pieces follow (agent_audio)."""
         audio = self._audio(msg)
         stream = None
         if audio is None and text:
             stream = self._streams[key] = LineStream()
-        self.voice.say("main", key, text, audio, stream=stream)
+        self._ask = AskDue(self._clock) if asks else None
+        self.voice.say("main", key, text, audio, done=self._ask, stream=stream)
 
     def _on_audio(self, msg: dict) -> None:
         stream = self._streams.get(str(msg.get("key") or ""))
@@ -579,7 +635,7 @@ class AgentSession:
         if msg.get("job"):
             card.job = str(msg["job"])
         self._show()
-        self._say_line("plan", str(msg.get("spoken") or card.pitch), msg)  # the short one; the card has it all
+        self._say_line("plan", str(msg.get("spoken") or card.pitch), msg, asks=True)  # the short one; the card has it all
 
     def _on_step(self, msg: dict) -> None:
         card = self.card
@@ -610,7 +666,9 @@ class AgentSession:
             if s["state"] == "":
                 s["state"] = "skipped"
         self._show()
-        self._say_line("result_" + card.result["outcome"], card.result["say"], msg)
+        asks = card.result["outcome"] == "not_verified" and card.undo_offered  # "Quer que eu desfaça?"
+        self._undo_asked = self._clock() if asks else 0.0
+        self._say_line("result_" + card.result["outcome"], card.result["say"], msg, asks=asks)
         try:
             if card.result["say"]:
                 self.ui.remind(card.result["say"])  # the tray says it too: the chat may be hidden
@@ -627,6 +685,9 @@ class AgentSession:
         if self._launcher_dir is not None:
             kwargs["launcher_dir"] = self._launcher_dir
         kwargs.update(self._call_kwargs)
+        if msg.get("game"):
+            # this app only finds the default game's folder: another game's task must never run on it
+            kwargs["game_dir"] = None
         if kwargs["game_dir"] is None:
             self.send({"type": "agent_pc_result", "task_id": msg.get("task_id"), "call_id": msg.get("call_id"),
                        "ok": False, "error": "refused", "reason": "no_game_folder"})
@@ -694,6 +755,12 @@ class AgentSession:
             return None
         with self._lock:
             card = self.card
+            if self.undo_asked():
+                choice = classify(text)
+                self._undo_asked = 0.0  # answered, or the talk moved on: a later "sim" is never this one's
+                if choice == "yes":
+                    self._undo()
+                return choice if choice in ("yes", "no") else None
             if card is None or card.phase not in ("looking", "plan", "running"):
                 return None
             choice = classify(text)

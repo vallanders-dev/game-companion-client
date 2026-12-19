@@ -46,14 +46,50 @@ def sha256_of(path: Path) -> str | None:
         return None
 
 
-def safe_root(path: str | Path) -> Path:
+class TaskFailed(Exception):
+    """A change step failed (a locked file, the antivirus, a disk error, a bad reply) and the
+    WHOLE task was rolled back before this was raised. `rollback["complete"]` False = some of it
+    could not go back: the player must not hear "seu jogo tá igual a antes"."""
+    kind = "failed"
+
+    def __init__(self, title: str, rollback: dict):
+        super().__init__(title)
+        self.title = title
+        self.rollback = rollback
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.rollback.get("complete", not self.rollback.get("problems")))
+
+
+def _abort(j: Journal, cls: type, title: str, err: BaseException):
+    raise cls(title, j.rollback()) from err
+
+
+def rolls_back(fn):
+    """A change tool that leaves no half task: Refused (nothing done by this step) and TaskFailed pass
+    through; any other failure rolls the whole task back and becomes TaskFailed."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(j: Journal, *args, **kwargs):
+        try:
+            return fn(j, *args, **kwargs)
+        except (Refused, TaskFailed):
+            raise
+        except Exception as err:  # noqa: BLE001 - locked file, antivirus, disk full, a bad reply...
+            _abort(j, TaskFailed, fn.__name__, err)
+    return wrapper
+
+
+def safe_root(path: str | Path, marks: tuple[str, ...] = GAME_MARKS) -> Path:
     """`path` resolved, if it is a folder this code may change; Refused otherwise."""
     root = Path(path).resolve()
     if not root.is_dir():
         raise Refused("folder", "not a folder")
     if (root / ".git").exists() or root == Path(root.anchor) or root == Path.home().resolve():
         raise Refused("folder", "not a game folder")
-    if not any((root / m).exists() for m in GAME_MARKS):
+    if not any((root / m).exists() for m in marks):
         raise Refused("folder", "not a game folder")
     return root
 
@@ -91,8 +127,11 @@ class Journal:
     launcher_open), read before each change (default: the real windows, at call time)."""
 
     def __init__(self, game_dir: str | Path, *, launcher_dir: str | Path | None = None,
-                 task_id: str | None = None, accepted: bool = False, running_check=None):
-        game = safe_root(game_dir)
+                 task_id: str | None = None, accepted: bool = False, running_check=None, game: str = ""):
+        from client.agent import packs  # noqa: PLC0415
+        self.game_name, self.pack = game, packs.get(game)
+        game = safe_root(game_dir, self.pack.marks or GAME_MARKS)
+        self._anticheat: bool | None = None
         self.roots: dict[str, Path] = {"game": game}
         if launcher_dir is not None and Path(launcher_dir).resolve() != game:
             self.roots["launcher"] = safe_root(launcher_dir)
@@ -109,16 +148,29 @@ class Journal:
 
     # ---- the gate -------------------------------------------------------------------------------
     def guard(self, *, launcher_too: bool = False) -> None:
+        self.permit()
+        self.check_running(launcher_too=launcher_too)
+
+    def permit(self) -> None:
+        """What no pack can skip: every write and move below asks it first."""
         if not self.accepted:
             raise Refused("no_yes", "change before the player's yes")
         if self.undone:
             raise Refused("undone")
-        self.check_running(launcher_too=launcher_too)
+        if not self.pack.changes:
+            raise Refused("no_pack", "this game has no pack: nothing in its folder is written")
+        if self.anticheat():
+            raise Refused("anticheat")
+
+    def anticheat(self) -> bool:
+        if self._anticheat is None:  # looked at once per task
+            from client.agent import pc_base  # noqa: PLC0415
+            self._anticheat = pc_base.anticheat_in(self.roots["game"])
+        return self._anticheat
 
     def check_running(self, *, launcher_too: bool = False) -> None:
         if self.running_check is None:
-            from client.agent import pc_read
-            game_open, launcher_open = pc_read.minecraft_running()
+            game_open, launcher_open = self.pack.running(self.roots["game"])
         else:
             game_open, launcher_open = self.running_check()
         if game_open:
@@ -133,6 +185,7 @@ class Journal:
     def _save(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         doc = {"task_id": self.task_id, "roots": {k: str(v) for k, v in self.roots.items()},
+               **({"game": self.game_name} if self.game_name else {}),
                "entries": self.entries, "undone": self.undone, "saved": time.strftime("%Y-%m-%dT%H:%M:%S")}
         _atomic_write(self.dir / "journal.json", json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8"))
 
@@ -144,13 +197,13 @@ class Journal:
 
     @classmethod
     def load(cls, game_dir: str | Path, task_id: str, *, running_check=None) -> "Journal":
-        game = safe_root(game_dir)
+        game = Path(game_dir).resolve()
         if not task_id.replace("-", "").isalnum():
             raise Refused("task_id")
         doc = json.loads((game / OLD_DIR / JOURNAL_DIR / task_id / "journal.json").read_text(encoding="utf-8"))
         launcher = doc.get("roots", {}).get("launcher")
         j = cls(game, launcher_dir=launcher if launcher and Path(launcher).resolve() != game else None,
-                task_id=task_id, accepted=True, running_check=running_check)
+                task_id=task_id, accepted=True, running_check=running_check, game=str(doc.get("game") or ""))
         for e in doc.get("entries", []):
             if e.get("root") not in j.roots:
                 raise Refused("journal")
@@ -164,7 +217,7 @@ class Journal:
     @classmethod
     def latest(cls, game_dir: str | Path, *, running_check=None) -> "Journal | None":
         """The newest task's journal in this game folder that still has something to undo."""
-        base = safe_root(game_dir) / OLD_DIR / JOURNAL_DIR
+        base = Path(game_dir).resolve() / OLD_DIR / JOURNAL_DIR  # load() checks the folder, by its game's marks
         if not base.is_dir():
             return None
         for d in sorted((p for p in base.iterdir() if (p / "journal.json").is_file()), reverse=True):
@@ -189,6 +242,7 @@ class Journal:
                 pass
             raise
     def write_file(self, root: str, rel: str, data: bytes) -> dict:
+        self.permit()
         target = self.path(root, rel)
         before = target.read_bytes() if target.exists() else None
         entry = {"op": "write", "root": root, "path": _check_rel(rel),
@@ -200,6 +254,7 @@ class Journal:
 
     def place(self, root: str, part: Path, rel: str) -> dict:
         """A finished temp file (same folder) renamed to `rel`, where nothing is (move it aside first)."""
+        self.permit()
         target = self.path(root, rel)
         if target.exists():
             raise Refused("exists", target.name)
@@ -209,6 +264,7 @@ class Journal:
         return dict(entry)
 
     def move_aside(self, root: str, rel: str) -> dict:
+        self.permit()
         src = self.path(root, rel)
         if not src.is_file():
             raise Refused("missing", src.name)
@@ -235,6 +291,8 @@ class Journal:
         if self.undone:
             return {"undone": 0, "kept_aside": 0, "problems": [], "already": True, "complete": True}
         if not force:
+            if self.running_check is None:  # a crashed game's error window, or the launcher: Ombri closes them itself
+                self.pack.clear_leftovers(launcher=any(e["root"] == "launcher" for e in self.entries))
             # the game holds its jars and rewrites options.txt on exit; the launcher rewrites its profiles
             self.check_running(launcher_too=any(e["root"] == "launcher" and e.get("path") == "launcher_profiles.json"
                                                 for e in self.entries))

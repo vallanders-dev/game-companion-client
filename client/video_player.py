@@ -255,6 +255,16 @@ def _has_window(pids: set[int]) -> bool:
     return bool(found)
 
 
+def _in_front(pids: set[int]) -> bool:
+    """The window being used right now belongs to one of these processes (True when Windows can't say)."""
+    try:
+        import win32gui
+        import win32process
+        return win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1] in pids
+    except Exception:  # noqa: BLE001 - not known: never close it under somebody typing
+        return True
+
+
 def video_id_of(url: str) -> str | None:
     """The 11-character id of a single YouTube video link (watch?v=, youtu.be/,
     /shorts/, /embed/, /live/), else None - a playlist, a channel or any other
@@ -1058,7 +1068,7 @@ class VideoPlayer:
         whether YouTube plays it."""
         if not VIDEO_ID.match(video_id or "") or not self.available():
             return False
-        if self._signing:
+        if self._signing and not self.may_close_sign_in():
             self._set(Snapshot("blocked", video_id, error="signing"))
             return True
         self._set(Snapshot("starting", video_id))
@@ -1131,6 +1141,27 @@ class VideoPlayer:
         self._signin_seen, self._signin_gone = False, time.monotonic()
         self._signing, self._then_music = "signing", music
         self._send("signin")
+        return True
+
+    def sign_in_up(self) -> bool:
+        """The sign-in window was seen and is still there, maybe minimized: the pane offers to close it."""
+        return self._signing == "signing" and self._signin_seen
+
+    def may_close_sign_in(self) -> bool:
+        """Ombri closes the sign-in window by itself when a video is asked for and this profile has already
+        played videos (owner, 2026-12-18: the window sat minimized and every video waited). Not before that
+        proof, nor while that window is the one in front: a password may be half typed there, and the pane's
+        button (the gamer's yes) does it instead."""
+        return (self._signing == "signing" and self._signin_seen and self._known() == "plays"
+                and not _in_front({p.pid for p in _profile_edges(self._folder())}))
+
+    def close_sign_in(self) -> bool:
+        """The player's click on the pane's "close the YouTube window": the same as that window's X, so what
+        they signed in to is saved and `_signin_tick` goes on from there. Never called without the click:
+        a password may be half typed in it."""
+        if not self.sign_in_up():
+            return False
+        self._send("closesignin")
         return True
 
     def sign_out(self) -> bool:
@@ -1262,13 +1293,18 @@ class VideoPlayer:
                     return
                 if cmd[0] == "signin":
                     self._open_signin()
+                elif cmd[0] == "closesignin":
+                    if self._signing == "signing":  # not the hidden player, back by now after a second click
+                        _ask_to_close({p.pid for p in _profile_edges(self._folder())})
                 elif cmd[0] == "signout":
                     self._clear()
                 elif self._signing and cmd[0] in ("open", "warm", "idle"):
-                    pass  # Edge is the player's until they close that window
+                    if cmd[0] == "open":
+                        self._signin_in_the_way(cmd[1])
+                    # else: Edge is the player's until that window closes
                 elif cmd[0] in ("open", "warm") and self._proc is None and self._left_signing_in():
                     if cmd[0] == "open":
-                        self._set(Snapshot("blocked", cmd[1], error="signing"))
+                        self._signin_in_the_way(cmd[1])
                 elif cmd[0] == "open":
                     self._open(cmd[1], cmd[2], *cmd[3:])
                 elif cmd[0] == "idle" and self._linked:
@@ -1326,6 +1362,17 @@ class VideoPlayer:
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    creationflags=NO_WINDOW, env=_edge_env())
         print("[vídeo] janela de entrar no YouTube aberta", flush=True)
+
+    def _signin_in_the_way(self, video_id: str) -> None:
+        """A video asked for while the sign-in window is up. Proven profile: its X is pressed here (Edge saves
+        the cookies and quits, `_signin_tick` restarts the hidden player, the pane opens the video again).
+        Else the video waits for the gamer's click on the pane's button."""
+        if self.may_close_sign_in():
+            print("[vídeo] janela de entrar no YouTube ainda aberta, perfil já tocou vídeos: fechada pelo Ombri", flush=True)
+            _ask_to_close({p.pid for p in _profile_edges(self._folder())})
+            self._set(Snapshot("starting", video_id))
+        else:
+            self._set(Snapshot("blocked", video_id, error="signing"))
 
     def _left_signing_in(self) -> bool:
         """Ombri was closed and opened with the sign-in window still up: it is the player's, not a leftover."""

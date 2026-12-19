@@ -17,7 +17,7 @@
   "closing_ack": "Sure thing! Just call me if you need anything.",
   "game_none": "Got it, no game then. I won't ask again.",
   "ack": "Yes?",
-  "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show the panel over it. In windowed or borderless fullscreen it shows up.",
+  "pane_fullscreen": "The game is in exclusive fullscreen, so Windows won't let me show my window over it. In windowed or borderless fullscreen it shows up.",
   "task_install_done": "Done: the install is finished. The details are in the chat.",
   "task_install_failed": "The install didn't work. I left the reason in the chat.",
   "task_fabric_added": "Done: the Fabric profile is in your launcher now. Just start the game with it.",

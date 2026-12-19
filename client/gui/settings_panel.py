@@ -58,6 +58,7 @@ from client.gui.settings_save import clean_token, submit
 from client.gui.theme import DARK_THEME as T
 from client.gui.token_dialog import UI as FORM_UI
 from client.gui.ui_texts import ui
+from client.updater import local_version
 from client.gui.widgets import (
     ACCENT, CONTROL, CREAM, KEEP_BLUE, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon,
 )
@@ -832,7 +833,15 @@ class SettingsPanel(QWidget):
         col.setContentsMargins(20, 6, 20, 0)
         col.setSpacing(6)
         self.title = _label(size=22, weight=600, heading=True)
-        col.addWidget(self.title)
+        head = QHBoxLayout()
+        head.addWidget(self.title, 1)
+        # the version that is running: read once, an update only goes in when Ombri starts
+        self.version = local_version()
+        self.version_label = _label(size=13, color=TEXT_2)
+        head.addWidget(self.version_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        col.addLayout(head)
+        if self.version == "0.0.0":  # VERSION not readable: say nothing
+            self.version_label.hide()
         self.intro = _label(name="sub")
         self.intro.setWordWrap(True)
         col.addWidget(self.intro)
@@ -1094,6 +1103,7 @@ class SettingsPanel(QWidget):
     def _relabel(self) -> None:
         s, u = self._s, self._u
         self.title.setText(ui(self.ui_language, "nav_settings"))
+        self.version_label.setText(u("set_version", version=self.version))
         self.intro.setText(u("set_intro"))
         self.card_voice.caps.setText(u("set_card_voice").upper())
         self.card_game.caps.setText(u("set_card_game").upper())

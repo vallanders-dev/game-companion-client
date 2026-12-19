@@ -162,7 +162,7 @@ SKIN_ACTIVE_S = 3 * 3600.0
 # every key game_pane.state() sends: one left out never reaches the server (2026-12-09: "videos" was
 # missing, so the server always heard "this pane plays no videos" and every video went to the chat)
 PANE_STATE_KEYS = ("open", "kind", "folded", "index", "count", "pinned", "title", "query", "style", "guide",
-                   "folded_kind", "playing", "videos", "video_card", "song", "songs")
+                   "folded_kind", "playing", "videos", "video_card", "song", "songs", "gallery")
 
 
 def _set_voice(key: str) -> None:
@@ -318,12 +318,14 @@ def _live(session, settings) -> LiveTranscript | None:
     return LiveTranscript(session, voices.get(_voice).language)
 
 
-def _live_result(live, wav) -> str | None:
-    """Ends the live take; the id to send instead of the WAV, or None."""
+def _live_result(live, wav, heard: list | None = None) -> str | None:
+    """Ends the live take; the id to send instead of the WAV, or None. `heard` gets its words."""
     if live is None:
         return None
     text = live.finish()
     if text and wav:
+        if heard is not None:
+            heard.append(text)
         telemetry(f"  (ouvido ao vivo: {text!r})")
         return live.id
     return None
@@ -341,12 +343,18 @@ def _live_result(live, wav) -> str | None:
 FOLLOW_UP_OUTCOMES = ("answered", "no_notes")
 FOLLOW_UP_MIN_SPEECH = 0.35
 FOLLOW_UP_VAD_THRESHOLD = 0.6
+# After a question of Ombri's own (a repair plan, "Quer que eu desfaça?"; owner, 2026-12-18): the answer is one short
+# word, and there is a card to read first. Off with the same setting.
+ASK_MIN_SPEECH = 0.15
+ASK_SECONDS = 8.0
 
 
 def _listen_for_follow_up(settings, triggers: list, seconds: float,
-                          session=None) -> tuple[bytes | None, object | None, str | None]:
+                          session=None, *, onset: float = FOLLOW_UP_MIN_SPEECH, heard: list | None = None,
+                          done=None) -> tuple[bytes | None, object | None, str | None]:
     """(WAV of a follow-up or None, a trigger pressed during the window or None,
-    the live take's id when its words were heard live)."""
+    the live take's id when its words were heard live). `heard` gets those words;
+    `done()` True ends the window (the question was answered with a click)."""
     for trigger in triggers:
         trigger.clear()
     fired: list = []
@@ -355,7 +363,7 @@ def _listen_for_follow_up(settings, triggers: list, seconds: float,
         hit = next((trigger for trigger in triggers if trigger.pressed()), None)
         if hit is not None:
             fired.append(hit)
-        return hit is not None
+        return hit is not None or (done is not None and done())
 
     _UI.state("ouvindo")
     live = _live(session, settings)
@@ -365,10 +373,10 @@ def _listen_for_follow_up(settings, triggers: list, seconds: float,
             min_duration=settings.mic_min_duration,
             vad_threshold=max(settings.mic_vad_threshold, FOLLOW_UP_VAD_THRESHOLD),
             speech_pad_ms=settings.mic_speech_pad_ms, no_speech_timeout=seconds,
-            start_tone=False, abort=key_pressed, min_speech_onset=FOLLOW_UP_MIN_SPEECH,
+            start_tone=False, abort=key_pressed, min_speech_onset=onset,
             smart_turn=getattr(settings, "smart_turn", True), live=live,
         )
-    live_id = _live_result(live, wav)
+    live_id = _live_result(live, wav, heard)
     _UI.state("pensando" if wav else "idle")
     return wav, (fired[0] if fired else None), live_id
 
@@ -401,7 +409,12 @@ def _sync_guide_words() -> None:
     on every change of the `_GUIDE` mirror. Nothing when the setting is off."""
     voice = _VOICE
     if voice is not None:
-        voice.set_guide(bool(_GUIDE["id"]))
+        voice.set_guide(bool(_GUIDE["id"]) or _gallery_up())
+
+
+def _gallery_up() -> bool:
+    """The in-game window shows the builds' gallery (its words move it too)."""
+    return _PANE.get("kind") == "gallery" and isinstance(_PANE.get("gallery"), dict)
 
 
 def _known_game_names(settings) -> list[str]:
@@ -893,11 +906,16 @@ def _guide_field() -> dict:
     "quero construir uma casa" can start it), {"list": True} while it lists
     the builds, {id, layer} with a build open. net.py sends it only when the
     server advertises "build_guide"."""
+    # "gallery": this app's in-game window shows the builds' list as pictures, one
+    # at a time (owner 2026-12-19); "shown" the one on screen ("quero essa")
     if _GUIDE["id"]:
-        return {"id": _GUIDE["id"], "layer": _GUIDE["layer"]}
+        return {"id": _GUIDE["id"], "layer": _GUIDE["layer"], "gallery": True}
     if _GUIDE["list"]:
-        return {"list": True}
-    return {}
+        on = _PANE.get("gallery") if isinstance(_PANE.get("gallery"), dict) else {}
+        # the one on screen ("quero essa") and its neighbours ("próxima" / "anterior")
+        return {"list": True, "gallery": True, **{k: on[k] for k in ("shown", "next", "prev")
+                                                  if isinstance(on.get(k), str) and on[k]}}
+    return {"gallery": True}
 
 
 def _visual_field() -> dict | None:
@@ -1509,6 +1527,9 @@ def _pane_command(cmd: str) -> None:
             _PANE.update(new)  # never empty in between: "play X" reads it from another thread
             for k in [k for k in _PANE if k not in new]:
                 _PANE.pop(k, None)
+            if isinstance(new.get("gallery"), dict):
+                _fetch_gallery_fronts(new["gallery"].get("want"))
+            _sync_guide_words()  # the gallery's "próxima" is heard while it is up
         return
     if cmd.startswith("song_result:"):
         try:
@@ -1554,6 +1575,38 @@ def _apply_guide_message(body: dict) -> None:
     _UI.guide(body)
 
 
+_GALLERY_ASKED: set = set()  # fronts already asked for this run (cached, failed or on their way)
+_LAST_OPEN: dict = {}  # the last `open` body: a window put back by the orb resumes its pictures
+
+
+def _fetch_gallery_fronts(want) -> None:
+    """The gallery's pictures (game_pane: the build on screen and the next
+    ones): each build's finished `front` shot, asked once, a few at a time."""
+    session = _SESSION
+    ids = [g for g in (want if isinstance(want, list) else [])[:8]
+           if isinstance(g, str) and build_assets.valid_shot(g, "front") and g not in _GALLERY_ASKED]
+    if not ids:
+        return
+    have = {g: b for g in ids if (b := build_assets.shots_have(g, ["front"]).get("front"))}
+    for g, b64 in have.items():
+        _UI.guide_assets(g, shots={"front": b64})
+    ids = [g for g in ids if g not in have]
+    _GALLERY_ASKED.update(ids)
+    if not ids:
+        return
+    if session is None or not session.supports("build_shots"):
+        for g in ids:
+            _UI.guide_assets(g, missing=["front"])
+        return
+
+    def one(g: str) -> None:
+        build_assets.shots_fetch(session, g, ["front"], on_each=lambda name, b64: _UI.guide_assets(g, shots={name: b64}),
+                                 on_fail=lambda name: (_GALLERY_ASKED.discard(g), _UI.guide_assets(g, missing=[name])))
+
+    for g in ids:
+        threading.Thread(target=one, args=(g,), name="gallery-front", daemon=True).start()
+
+
 def _fetch_guide_assets(body: dict) -> None:
     """After a guide `open`: the chips' icons (this PC's cache first, then the
     server) and the real screenshots of the steps the server says it has
@@ -1569,21 +1622,31 @@ def _fetch_guide_assets(body: dict) -> None:
     if have:
         _UI.guide_assets(guide_id, icons=have)
     names = build_assets.shot_names(body.get("shots"), int(body.get("layers") or 0))
+    _LAST_OPEN.clear()
+    _LAST_OPEN.update(body)
     cached = build_assets.shots_have(guide_id, names)
     if cached:
         _UI.guide_assets(guide_id, shots=cached)
     if session is None or not session.supports("build_shots") or not (missing or names):
+        left = [n for n in names if n not in cached]
+        if left:
+            _UI.guide_assets(guide_id, missing=left)  # nothing will come: the grid, not a wait
         return
 
-    def work() -> None:
-        if missing:
-            got = build_assets.icons_fetch(session, missing)
-            if got:
-                _UI.guide_assets(guide_id, icons=got)
+    def shots() -> None:
+        # the layer pictures first and on their own: they are what the player looks at
         build_assets.shots_fetch(session, guide_id, names, on_each=lambda name, b64: _UI.guide_assets(guide_id, shots={name: b64}),
-                                 still_wanted=lambda: _GUIDE["id"] == guide_id)
+                                 still_wanted=lambda: _GUIDE["id"] == guide_id,
+                                 on_fail=lambda name: _UI.guide_assets(guide_id, missing=[name]))
 
-    threading.Thread(target=work, name="guide-assets", daemon=True).start()
+    def icons() -> None:
+        got = build_assets.icons_fetch(session, missing)
+        if got:
+            _UI.guide_assets(guide_id, icons=got)
+
+    threading.Thread(target=shots, name="guide-shots", daemon=True).start()
+    if missing:
+        threading.Thread(target=icons, name="guide-icons", daemon=True).start()
 
 
 def _guide_by_voice(command: str | None) -> str | None:
@@ -1596,7 +1659,7 @@ def _guide_by_voice(command: str | None) -> str | None:
     the main loop sends: the server's matcher answers with this layer's
     fixed line (no STT, no Kimi, not counted as a use). None = handled, or
     nothing to do (the pane closed meanwhile)."""
-    if command not in ("next", "back", "repeat") or not _GUIDE["id"]:
+    if command not in ("next", "back", "repeat") or not (_GUIDE["id"] or _gallery_up()):
         return None
     word = guide_word(voices.get(_voice).language, command)
     print(t("guide_word_heard", word=word))
@@ -1620,8 +1683,11 @@ def _guide_command(cmd: str) -> None:
         except ValueError:
             layer = 0
         gid = parts[1][:64] if len(parts) > 1 else ""
+        was = _GUIDE["id"]
         _GUIDE.update(id=gid or None, layer=layer, list=len(parts) > 3 and parts[3] == "list")
         _sync_guide_words()
+        if gid and gid != was and _LAST_OPEN.get("id") == gid:
+            _fetch_guide_assets(dict(_LAST_OPEN))  # the orb put the window back: the pictures not yet here come now
         return
     session = _SESSION
     language = voices.get(_voice).language
@@ -1810,16 +1876,19 @@ def cmd_ask(_args: argparse.Namespace) -> int:
     no_game = False
     pending_fired = None
     follow_up_wav: bytes | None = None
-    follow_up_live: str | None = None  # the follow-up's words, heard live
+    follow_up_live: str | None = None  # the follow-up's words, heard live (the take's id)
+    typed_chat = False  # the last question was typed: Ombri's own question then opens no mic
+    follow_up_words: list = []  # ...and the words: a "sim" to a plan is matched on this PC
     # The end-of-session recap (docs/player_notes.md, piece C): watches the
     # game's PROCESS, offers once when it has been gone for 20 s, and only
     # when this server has the turn ("recap" in auth_ok.features).
     recap = RecapTrigger()
     recap_due = False
     # A voice command with no game: the server hears it first, and only the morning
-    # report is answered (`only_if_report`); anything else gets the game question.
+    # answered as it is (owner, 2026-12-18); only a server from before that asks back for the game ("need_game").
     report_probe = False
     ask_game_now = False
+    note_waiting = ""  # a note typed with no game open: kept until its game is picked
     # The detected game that was in front when the player picked another one:
     # it doesn't take over again (a newly detected, different game does).
     pick_shadow: str | None = None
@@ -1860,6 +1929,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 recap.forget()  # picked by hand: no matched window to watch for the recap
                 print(t("game_picked", name=picked))
                 print("-" * 48)
+                if note_waiting:
+                    kept, note_waiting = note_waiting, ""
+                    _typed_note(session, picked, kept)
         detected, pick_shadow = _after_pick(detect_game(settings.game_aliases_path), pick_shadow)
         play_history.seen(detected)  # the play report counts what Ombri sees in front, any launcher
         if detected:
@@ -1900,9 +1972,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 continue
             elif ((_VOICE is not None and fired is _VOICE.wake) or (fired is not remember_manager and not asked_already)) \
                     and session.supports("report_without_game"):
-                # F8 / the pad / "Ei Ombri" with no game: the question goes first. A report or
-                # a skin needs no game (adding a skin needs the launcher CLOSED, owner 2026-12-03);
-                # anything else comes back "need_game" and the next pass asks which game.
+                # F8 / the pad / "Ei Ombri" with no game: the question goes as it is, and the server
+                # answers it (owner, 2026-12-18: no game open is a normal state). Only an older server
+                # sends "need_game" back, and the next pass asks which game.
                 report_probe = True
                 pending_fired = fired
                 game = ""
@@ -1968,13 +2040,24 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 print(t("interrupted_note" if fired is remember_manager else "interrupted_ask"))
         else:
             scene, fired = prompt_scene(
-                all_triggers + [_NOTICES], scene_prompt,
+                all_triggers + [_NOTICES] + ([_AGENT.ask_due] if _AGENT is not None else []), scene_prompt,
                 game_changed=_foreground_game_changed, game_poll_seconds=settings.game_detect_poll_seconds,
             )
 
         if fired is _NOTICES:
             # a task ended while nothing was running: said now (a key during it is the next command)
             pending_fired = _say_notices(barge)
+            continue
+        if _AGENT is not None and fired is _AGENT.ask_due:
+            # a plan (or "Quer que eu desfaça?") has just been said: the mic opens for the answer, no F8
+            _AGENT.ask_taken()
+            seconds = load_follow_up_seconds()
+            if seconds > 0 and not typed_chat and not _PAUSED.is_set():
+                follow_up_words = []
+                telemetry("  (ouvindo a resposta, sem F8)")
+                follow_up_wav, pending_fired, follow_up_live = _listen_for_follow_up(
+                    settings, all_triggers, max(seconds, ASK_SECONDS), session, onset=ASK_MIN_SPEECH,
+                    heard=follow_up_words, done=lambda: not _AGENT.asking())
             continue
         probe_turn, report_probe = report_probe, False
         if fired is _CHAT.mic:
@@ -1991,7 +2074,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             text, remember, typed_screen = message
             if remember:
                 if not game:
-                    _UI.chat_done("no_game")  # a note belongs to a game
+                    note_waiting = text  # a note belongs to a game: saved (after its yes) once one is picked
+                    _UI.chat_done("no_game")
                 else:
                     _typed_note(session, game, text)
                 print("-" * 48)
@@ -2059,6 +2143,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         heard_live = None  # the words heard live, kept for an agent plan's spoken reply
         if used_trigger and _AGENT is not None:
             _AGENT.voice.stop()  # a key press cuts the agent's line: the player is about to talk
+            _AGENT.ask_taken()
         if used_trigger:
             print(t("capturing"))
             screenshot, no_screen_reason = _capture_for_turn(settings)
@@ -2071,6 +2156,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             if follow_up_wav is not None:
                 wav, follow_up_wav = follow_up_wav, None
                 live_id, follow_up_live = follow_up_live, None
+                heard_live = " ".join(follow_up_words) or None
                 heard_in_window = True
             elif wake_audio is not None:
                 wav = wake_audio  # "Ei Ombri, <question>": already recorded
@@ -2125,7 +2211,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
 
         # An agent task on (client/agent_session.py): a "sim" / "só os mods" / "cancelar" heard (or typed)
         # while its plan waits is the reply, not a question; anything else stays a question.
-        agent_reply = _AGENT.heard(question_text or heard_live or "") if _AGENT is not None and _AGENT.active else None
+        agent_reply = _AGENT.heard(question_text or heard_live or "") if _AGENT is not None and (_AGENT.active or _AGENT.undo_asked()) else None
         if agent_reply:
             if typed_chat:  # the typed reply's bubble gets its one-line answer
                 from client.gui.ui_texts import ui as _ui_text
@@ -2328,7 +2414,10 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         if outcome == "agent" and _AGENT is not None:
             _AGENT.expect()  # the server starts the task right after this turn: its card and voice follow
         if probe_turn:
-            if outcome in ("need_game", "empty_question"):
+            if outcome == "empty_question":  # nothing was said: no question back about a game
+                print("-" * 48)
+                continue
+            if outcome == "need_game":  # a server from before 2026-12-18
                 ask_game_now = True
                 print("-" * 48)
                 continue
@@ -2387,8 +2476,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         follow_seconds = load_follow_up_seconds()
         if (follow_seconds > 0 and pending_fired is None and outcome in FOLLOW_UP_OUTCOMES
                 and not typed_chat and not result.get("interrupted") and not _PAUSED.is_set()):
+            follow_up_words = []
             follow_up_wav, pending_fired, follow_up_live = _listen_for_follow_up(
-                settings, all_triggers, follow_seconds, session)
+                settings, all_triggers, follow_seconds, session, heard=follow_up_words)
             if follow_up_wav is not None:
                 telemetry("  (janela de continuação: fala ouvida)")
         print("-" * 48)

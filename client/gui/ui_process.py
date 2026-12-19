@@ -448,6 +448,10 @@ class Ui:
         self.window.guide_state_changed.connect(self.pane.follow_guide)
         self.pane.guide_step.connect(self.window.guide.step)
         self.pane.guide_close_requested.connect(lambda: self.window.guide.close_guide(False))
+        # the gallery's picture clicked: open that build (main.py fetches it, as a click in the chat's list)
+        self.pane.guide_pick.connect(self.window.guide.request_open)
+        # the orb put a closed guide / gallery back: the same path as main.py's `guide` message
+        self.pane.guide_reopen.connect(self._guide_reopen)
         self.window.guide.finished.connect(self.pane.show_finished)  # the last layer done: the front shot stays up
         self.pane.state_changed.connect(
             lambda state: _send("pane_state:" + json.dumps(state, ensure_ascii=False, separators=(",", ":"))))
@@ -530,6 +534,11 @@ class Ui:
         from client.config import save_user_settings
 
         save_user_settings(chat_history=bool(on))
+
+    def _guide_reopen(self, msg: dict) -> None:
+        """A `guide` message to both views (main.py's, or the pane's own put-back)."""
+        self.pane.guide_message(msg)  # first: the build must be here before the keeper's state arrives
+        self.window.guide_message(msg)
 
     def _keep_turn(self, rec: dict) -> None:
         if not self._history_on():
@@ -728,8 +737,7 @@ class Ui:
             self.window.show_and_raise()
             self.window.open_chat(1 if msg.get("tab") == "links" else 0)
         elif kind == "guide":
-            self.pane.guide_message(msg)  # first: the build must be here before the keeper's state arrives
-            self.window.guide_message(msg)
+            self._guide_reopen(msg)
         elif kind == "guide_assets":
             # the build's real screenshots and block icons main.py fetched (client/build_assets.py)
             self.window.guide.guide_assets(msg)

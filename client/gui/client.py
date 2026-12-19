@@ -221,13 +221,16 @@ class HudClient:
         if isinstance(body, dict) and body.get("action"):
             self._send({"type": "guide", **{k: v for k, v in body.items() if k != "type"}})
 
-    def guide_assets(self, guide_id: str, icons: dict | None = None, shots: dict | None = None) -> None:
+    def guide_assets(self, guide_id: str, icons: dict | None = None, shots: dict | None = None,
+                     missing: list | None = None) -> None:
         """The Build pane's pictures as they land (client/build_assets.py,
         2026-11-24): `icons` {block id: base64 PNG} for the chips, `shots`
         {"layer_3" | "front" | ...: base64 JPEG} - the real screenshots of
-        `guide_id`'s steps and finished build. Sent several times per open."""
-        if guide_id and (icons or shots):
-            self._send({"type": "guide_assets", "id": str(guide_id), "icons": dict(icons or {}), "shots": dict(shots or {})})
+        `guide_id`'s steps and finished build. Sent several times per open.
+        `missing`: shot names that will not come (the pane stops waiting)."""
+        if guide_id and (icons or shots or missing):
+            self._send({"type": "guide_assets", "id": str(guide_id), "icons": dict(icons or {}), "shots": dict(shots or {}),
+                        "missing": [str(m) for m in (missing or [])]})
 
     def chat_cards(self, cards: list[dict]) -> None:
         """Cards under the newest answer: [{kind, url, title, site, thumb}]."""

@@ -9,6 +9,9 @@ computer name, the player's Minecraft name(s), tokens, ids and IP addresses befo
   crash_summary(game_dir)             the newest crash report or a failed load in logs/latest.log
   pc_specs()                          RAM, GPU(s), CPU cores
 
+One action lives here too, for the change phase only: close_error_windows() closes Fabric's own error window
+(what is left of a crash) before a repair (owner, 2026-12-18: results first).
+
 No folder is bound at import: `default_game_dir()` / `default_launcher_dir()` read the environment
 when they are called (CLAUDE.md: no import-time path defaults; a harness sets a scratch APPDATA).
 Results carry names and short values, never a path.
@@ -27,11 +30,13 @@ from pathlib import Path
 from typing import Any
 
 from client import game_context, last_played
+from client.agent import pc_base
+from client.agent.pc_base import (  # noqa: F401 - the base's, used here and by the harnesses under these names
+    MAX_TEXT_READ, _gpus, _scrub_value, _tail_text, _total_ram_gb, _windows_processes, pc_specs, ram_gb_from_bytes, scrub)
 
 FOLDERS = ("mods", "shaderpacks", "resourcepacks")
 MAX_LISTED = 400                 # files per folder (a bigger folder: the rest are counted, not read)
 MAX_MOD_JSON = 256 * 1024        # fabric.mod.json is a few KB
-MAX_TEXT_READ = 4 * 1024 * 1024  # a crash report / latest.log tail read at most
 SUMMARY_LINES = 60
 SUMMARY_CHARS = 4000
 
@@ -55,6 +60,7 @@ LOOK_OPTIONS = frozenset({"renderDistance", "graphicsMode", "entityShadows", "pa
 LAUNCHER_DEFAULT_RAM_GB = 2      # the official launcher's -Xmx when a profile sets no javaArgs
 
 GAME_EXES = ("javaw.exe", "java.exe")
+OFFICIAL_LAUNCHER_EXES, OFFICIAL_LAUNCHER_TITLE = ("minecraftlauncher.exe", "minecraft.exe"), "Minecraft Launcher"
 LAUNCHER_EXES = ("minecraftlauncher.exe", "minecraft.exe", "tlauncher.exe")
 ACCOUNT_FILES = ("launcher_accounts.json", "launcher_accounts_microsoft_store.json", "TlauncherProfiles.json")
 ACCOUNT_KEYS = {"name", "username", "displayName", "gamerTag", "userName", "playerName"}
@@ -75,24 +81,6 @@ def default_game_dir() -> Path:
 
 # --------------------------------------------------------------------------- scrub
 
-# the user's folder runs to the next separator, spaces included ("C:\\Users\\John Smith\\...");
-# at the end of a line it may take trailing words too - more scrubbed, never less
-_SEG = r"(?:<nome>|[^\\/\r\n\"'<>|*?]+)"
-_USER_PATH_RES = (
-    re.compile(r"(?i)\b[A-Z]:[\\/]+(?:Users|Documents and Settings)[\\/]+" + _SEG),
-    re.compile(r"(?i)(?<![\w.])[\\/]+(?:c[\\/]+)?Users[\\/]+" + _SEG),
-    re.compile(r"(?i)(?<![\w.])/home/" + _SEG),
-)
-_SECRET_RES = (
-    (re.compile(r"(?i)(--(?:accessToken|uuid|xuid|clientId|username)\s+)\S+"), r"\1<oculto>"),
-    (re.compile(r"(?i)\b(session(?:\s*id)?|token|access[_ ]?token)\s*[:=]\s*\S+"), r"\1: <oculto>"),
-    (re.compile(r"(?i)\bSetting user:\s*\S+"), "Setting user: <nome>"),
-    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<id>"),
-    (re.compile(r"\b[0-9a-fA-F]{32}\b"), "<id>"),
-    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
-)
-_IP_RE = re.compile(r"(?<![\w.+-])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?![\w.+-])")
-
 
 def _names_in(data, out: set[str]) -> None:
     if isinstance(data, dict):
@@ -109,13 +97,7 @@ def _names_in(data, out: set[str]) -> None:
 def private_names(game_dir: Path | None = None, launcher_dir: Path | None = None, extra_text: str = "") -> set[str]:
     """Names that must never leave the PC: the Windows user, the user folder's name, the computer,
     every account name the launchers keep, and a "Setting user: X" in `extra_text`. Read now."""
-    names: set[str] = set()
-    for var in ("USERNAME", "USER", "COMPUTERNAME", "USERDOMAIN"):
-        if os.environ.get(var):
-            names.add(os.environ[var])
-    for var in ("USERPROFILE", "HOME"):
-        if os.environ.get(var):
-            names.add(Path(os.environ[var]).name)
+    names: set[str] = pc_base.windows_names()
     for folder in {p for p in (game_dir, launcher_dir) if p}:
         for fname in ACCOUNT_FILES:
             path = Path(folder) / fname
@@ -128,72 +110,70 @@ def private_names(game_dir: Path | None = None, launcher_dir: Path | None = None
     return {n.strip() for n in names if n and len(n.strip()) >= 3}
 
 
-def scrub(text: str, names: set[str] | None = None, ips: bool = True) -> str:
-    """`text` with user folders, private names, tokens, ids, e-mails and (free text only: `ips`)
-    IP addresses replaced. Lists of names and versions pass ips=False: "1.2.3.4" is a mod version."""
-    # names first (a name with a space or an accent is whole here), then folders, then secrets
-    for name in sorted(names or (), key=len, reverse=True):
-        text = re.sub(r"(?i)(?<!\w)" + re.escape(name) + r"(?!\w)", "<nome>", text)
-    for rx in _USER_PATH_RES:
-        text = rx.sub("<pasta do usuário>", text)
-    for rx, repl in _SECRET_RES:
-        text = rx.sub(repl, text)
-    if ips:
-        text = _IP_RE.sub("<ip>", text)
-    return text
-
-
-def _scrub_value(value, names) -> Any:
-    if isinstance(value, str):
-        return scrub(value, names, ips=False)
-    if isinstance(value, list):
-        return [_scrub_value(v, names) for v in value]
-    if isinstance(value, dict):
-        return {k: _scrub_value(v, names) for k, v in value.items()}
-    return value
-
-
 # --------------------------------------------------------------------------- running?
 
-def _windows_processes() -> list[tuple[str, str]]:
-    """(exe name lower-case, window title) for every visible top-level window; [] off Windows."""
-    if sys.platform != "win32":
-        return []
-    import ctypes
-    from ctypes import wintypes
-    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
-    found: list[tuple[str, str]] = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def each(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
+ERROR_TITLE = "Fabric Loader"  # Fabric's own error window ("Incompatible mods found!"): the game crashed
+
+
+def is_error_window(exe: str, title: str) -> bool:
+    return exe in GAME_EXES and title.startswith(ERROR_TITLE)
+
+
+def only_error_window(processes=None) -> bool:
+    """Fabric's error window is up and no real game window is: the game already crashed, and that window is
+    what is left of it (owner, 2026-12-17: the repair refused while it was open). `processes` as below."""
+    procs = _windows_processes() if processes is None else processes
+    return (any(is_error_window(exe, title) for exe, title in procs)
+            and not any(exe in GAME_EXES and title.startswith("Minecraft") for exe, title in procs))
+
+
+def close_error_windows(wait_s: float = 15.0, *, processes=None, close=None, sleep=time.sleep,
+                        clock=time.monotonic) -> bool:
+    """Closes Fabric's error window the way its Exit does (WM_CLOSE), when it is ALL that is left of the game,
+    and waits for the crashed Java to let go of the mods. A real game window is never touched. True when no
+    game is up any more (nothing was there counts too). `processes` (a callable giving (exe, title) pairs) and
+    `close` (called once) are for a harness. Needs no yes: it blocks the fix and is only the crash's leftover."""
+    look = processes or _windows_processes
+    if not only_error_window(look()):
+        return not minecraft_running(look())[0]
+    if close is not None:
+        close()
+    elif sys.platform == "win32":
+        pc_base.close_windows(ERROR_TITLE, GAME_EXES)  # as its X / Exit
+    end = clock() + wait_s
+    while clock() < end:
+        if not minecraft_running(look())[0]:
+            # Fabric's forked window quits first; the game's own Java (no window, it holds the jars) right after
+            while processes is None and clock() < end and _fabric_java_alive():
+                sleep(0.25)
             return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION only
-        exe = ""
-        if handle:
-            try:
-                size = wintypes.DWORD(1024)
-                path = ctypes.create_unicode_buffer(1024)
-                if kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
-                    exe = path.value.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            finally:
-                kernel32.CloseHandle(handle)
-        found.append((exe, buf.value))
-        return True
+        sleep(0.25)
+    return False
 
-    user32.EnumWindows(each, 0)
-    return found
+
+def _fabric_java_alive() -> bool:
+    """A Java process of a Fabric game is still running (the crashed one, with no window left)."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    for p in psutil.process_iter(["name"]):
+        try:
+            if (p.info["name"] or "").lower() in GAME_EXES and any(
+                    "net.fabricmc.loader" in a for a in p.cmdline()):
+                return True
+        except Exception:  # noqa: BLE001 - gone / not ours to read
+            continue
+    return False
 
 
 def minecraft_running(processes=None) -> tuple[bool, bool]:
-    """(the Java game is open, a launcher is open). `processes`: (exe, title) pairs, for a test."""
+    """(the Java game is open, a launcher is open). `processes`: (exe, title) pairs, for a test.
+    Fabric's error window counts as the game here (the crashed Java holds the mod jars until it closes);
+    `only_error_window` tells the two apart."""
     procs = _windows_processes() if processes is None else processes
-    game = any(exe in GAME_EXES and (title.startswith("Minecraft") or title.startswith("Fabric Loader"))
+    game = any(exe in GAME_EXES and (title.startswith("Minecraft") or title.startswith(ERROR_TITLE))
                for exe, title in procs)
     launcher = any(exe in LAUNCHER_EXES or (exe in GAME_EXES and title.lower().startswith("tlauncher"))
                    for exe, title in procs)
@@ -299,6 +279,98 @@ def default_ram_gb(launcher_dir: Path, version_id: str) -> float:
     return LAUNCHER_DEFAULT_RAM_GB
 
 
+def launcher_clash(launcher_dir: Path, profiles: list[dict]) -> bool:
+    """True when the player's last try was in the official launcher and it cannot open that version because
+    TLauncher rewrote its file ("Unable to prepare assets for download", 2026-12-17): the argument entries say
+    "values" where Mojang has "value", so the official launcher drops the whole version before any mod loads.
+    Every check must hold, else False. Nothing is written, and launcher_log.txt is never opened: only its date
+    is read, because that file is the official launcher's alone (a TLauncher-only player has the same version
+    file, and it works there). `profiles`: read_profiles()'s, with "resolved" filled."""
+    if not profiles:
+        return False
+    last, vid = profiles[0], profiles[0].get("resolved") or ""
+    folder = last.get("game_dir")
+    if not re.fullmatch(r"[\w.\-+ ]{1,100}", vid) or game_context.loader_from_id(vid) != "fabric":
+        return False  # the way out told to the player was only proven for Fabric
+    if isinstance(folder, str) and folder.strip() and not last_played._same_dir(folder, launcher_dir):
+        return False  # Fabric's installer makes an entry on .minecraft: another folder's worlds would be missing
+    tried = last_played._when(last["last_used"])
+    version_dir = launcher_dir / "versions" / vid
+    try:
+        if not tried or (launcher_dir / "launcher_log.txt").stat().st_mtime < tried - last_played.CLOCK_SLACK_S:
+            return False  # an entry Fabric's installer dated, or the official launcher not used since
+        log = last_played.read_log(launcher_dir)
+        if log and log["started"] >= tried:
+            return False  # the game did start after that try: this crash is another one
+        if not ((version_dir / "TLauncherAdditional.json").is_file()
+                or (launcher_dir / "TlauncherProfiles.json").is_file()):
+            return False
+        args = json.loads((version_dir / f"{vid}.json").read_text(encoding="utf-8")).get("arguments")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(args, dict) and any(isinstance(e, dict) and "values" in e and "value" not in e
+                                          for part in args.values() if isinstance(part, list) for e in part)
+
+
+FABRIC_MAVEN = "https://maven.fabricmc.net/"
+
+
+def clean_version(launcher_dir: Path, vid: str) -> dict | None:
+    """The version file as Fabric's installer writes it, made from the copy TLauncher rewrote (owner, 2026-12-18:
+    Ombri repairs it). TLauncher merges Minecraft's own file in and spells "value" as "values": what is Minecraft's
+    goes out, what is left (Fabric's libraries, the entry's own Java options, like Iris's mods folder) stays, and the
+    file inherits from Minecraft's again. No download. None when anything is not exactly as expected."""
+    def flat(entries) -> list[str]:
+        out: list[str] = []
+        for e in entries or []:
+            v = e.get("value", e.get("values")) if isinstance(e, dict) else e
+            out += [v] if isinstance(v, str) else [str(x) for x in v or []]
+        return out
+    base = game_context.java_version_from_id(vid)
+    if not base or not re.fullmatch(r"[\w.\-+ ]{1,100}", vid):
+        return None
+    try:
+        doc, mc = (json.loads((launcher_dir / "versions" / v / f"{v}.json").read_text(encoding="utf-8")) for v in (vid, base))
+        if mc.get("inheritsFrom") or '"values"' in json.dumps(mc["arguments"]) or not mc["libraries"]:
+            return None  # Minecraft's own file was rewritten too
+        ours = {lib["name"] for lib in mc["libraries"]}
+        libs = [{"name": lib["name"], "url": FABRIC_MAVEN} for lib in doc["libraries"]
+                if lib["name"] not in ours and lib.get("url") == FABRIC_MAVEN]
+        names = " ".join(lib["name"] for lib in libs)
+        if "net.fabricmc:fabric-loader:" not in names or "net.fabricmc:sponge-mixin:" not in names \
+                or not str(doc["mainClass"]).startswith("net.fabricmc.") or doc.get("id") != vid:
+            return None
+        args = {}
+        for part in ("game", "jvm"):
+            known = set(flat(mc["arguments"].get(part)))
+            args[part] = [a for a in flat(doc["arguments"].get(part)) if a not in known]
+        return {"id": vid, "inheritsFrom": base, "releaseTime": doc["releaseTime"], "time": doc["time"],
+                "type": doc.get("type") or "release", "mainClass": doc["mainClass"], "arguments": args, "libraries": libs}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def official_launcher_up(processes=None) -> bool:
+    procs = _windows_processes() if processes is None else processes
+    return any(exe in OFFICIAL_LAUNCHER_EXES and title.startswith(OFFICIAL_LAUNCHER_TITLE) for exe, title in procs)
+
+
+def close_official_launcher(wait_s: float = 15.0, *, processes=None, close=None, sleep=time.sleep, clock=time.monotonic) -> bool:
+    """The official launcher closed as its own X does: it keeps its files in memory and writes them back when it
+    closes. Ombri opens it again after a repair that worked. Never TLauncher, never the game. True when it is gone."""
+    look = processes or _windows_processes
+    if not official_launcher_up(look()):
+        return True
+    (close or (lambda: pc_base.close_windows(OFFICIAL_LAUNCHER_TITLE, OFFICIAL_LAUNCHER_EXES)))()
+    end = clock() + wait_s
+    while clock() < end:
+        if not official_launcher_up(look()):
+            sleep(1.0)  # its last write
+            return True
+        sleep(0.3)
+    return False
+
+
 def read_options(game_dir: Path) -> dict[str, str]:
     """options.txt as key -> value (every key; callers pick the closed list)."""
     try:
@@ -314,7 +386,11 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
     root = Path(game_dir) if game_dir else default_game_dir()
     ldir = Path(launcher_dir) if launcher_dir else (root if (root / "launcher_profiles.json").is_file()
                                                      else default_launcher_dir())
-    game_open, launcher_open = running if running is not None else minecraft_running()
+    procs = None if running is not None else _windows_processes()
+    game_open, launcher_open = running if running is not None else minecraft_running(procs)
+    crashed = procs is not None and only_error_window(procs)
+    if crashed:
+        game_open = False  # Fabric's error window: the game crashed; the repair closes it after the yes
     profiles = read_profiles(ldir)
     for p in profiles:
         p["resolved"] = resolve_version_id(ldir, p)
@@ -332,6 +408,7 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
         "version": game_context.java_version_from_id(version_id),
         "running": bool(game_open),
         "launcher_open": bool(launcher_open),
+        **({"error_window": True} if crashed else {}),
         "options": {k: options[k] for k in OPTION_RULES if k in options},
         "profile": profile_handle(current["key"]) if current else None,
         "launcher_ram_gb": ram,
@@ -345,6 +422,10 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
                      for p in profiles[:5]],
         "mod_count": sum(1 for _ in mods_dir.glob("*.jar")) if mods_dir.is_dir() else 0,
     }
+    if launcher_clash(ldir, profiles):
+        info["launcher_clash"] = True  # only when sure
+        if clean_version(ldir, profiles[0]["resolved"]) is not None:
+            info["launcher_clash_fix"] = True  # Ombri can repair it (repair_version); else the server says the way out
     if kind not in ("unknown", "other"):
         info["launcher"] = kind  # left out when unknown: the server's pre_check lets a missing one pass
     return _scrub_value(info, private_names(root, ldir))
@@ -444,14 +525,6 @@ _LOG_FAIL_MARKS = ("Incompatible mods found", "Incompatible mod set", "Mod resol
                    "Exception in thread \"main\"", "Failed to start Minecraft", "Could not execute entrypoint")
 
 
-def _tail_text(path: Path) -> str:
-    with open(path, "rb") as f:
-        size = path.stat().st_size
-        if size > MAX_TEXT_READ:
-            f.seek(size - MAX_TEXT_READ)
-        return f.read().decode("utf-8", errors="replace")
-
-
 def _report_excerpt(text: str) -> str:
     """The head of a crash report up to its System Details (that block is the PC, the JVM flags and
     paths), plus any "Suspected Mod" lines."""
@@ -498,72 +571,6 @@ def crash_summary(game_dir: str | Path | None = None, *, now: float | None = Non
 
 
 # --------------------------------------------------------------------------- pc_specs
-
-def ram_gb_from_bytes(total: int) -> int:
-    """Whole GB, rounded DOWN: 11.6 GB is 11, so half of it (the RAM cap) is never above half the PC."""
-    return int(total // 1024 ** 3)
-
-
-def _total_ram_gb() -> int | None:
-    if sys.platform == "win32":
-        import ctypes
-
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-        stat = MEMORYSTATUSEX()
-        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-            return ram_gb_from_bytes(stat.ullTotalPhys)
-        return None
-    try:
-        return ram_gb_from_bytes(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-    except (ValueError, OSError, AttributeError):
-        return None
-
-
-def _gpus() -> list[dict]:
-    """Display adapters from the registry (name + dedicated memory); [] off Windows."""
-    if sys.platform != "win32":
-        return []
-    import winreg
-    base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-    out = []
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as key:
-            for i in range(32):
-                try:
-                    sub = winreg.EnumKey(key, i)
-                except OSError:
-                    break
-                if not sub.isdigit():
-                    continue
-                try:
-                    with winreg.OpenKey(key, sub) as k:
-                        name = str(winreg.QueryValueEx(k, "DriverDesc")[0])
-                        try:
-                            vram = winreg.QueryValueEx(k, "HardwareInformation.qwMemorySize")[0]
-                            vram_gb = round(int(vram) / 1024 ** 3, 1) if isinstance(vram, int) else None
-                        except OSError:
-                            vram_gb = None
-                except OSError:
-                    continue
-                if "basic display" in name.lower() or "basic render" in name.lower():
-                    continue
-                if not any(g["name"] == name for g in out):
-                    out.append({"name": name[:80], "vram_gb": vram_gb})
-    except OSError:
-        return []
-    return out
-
-
-def pc_specs() -> dict:
-    """{"ram_gb": int | None, "gpus": [{name, vram_gb}], "cpu_cores": int | None}"""
-    return _scrub_value({"ram_gb": _total_ram_gb(), "gpus": _gpus(), "cpu_cores": os.cpu_count()},
-                        private_names())
 
 
 READ_TOOLS = {"game_info": game_info, "installed_list": installed_list, "crash_summary": crash_summary,
