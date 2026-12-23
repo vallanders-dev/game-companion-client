@@ -9,7 +9,9 @@ account, so nothing of the player's session is read or used. It writes the game'
 
   announce(line)   called with a code-made line (pt/en/es) BEFORE any window opens (player rule 7)
   result           {"main_menu": bool, "result": ok | crash | mod_error | timeout | no_version |
-                    no_java | game_running | start_failed, "seconds": n, "crash": pc_read summary}
+                    no_java | game_running | start_failed | files_missing (the launcher never downloaded this
+                    version's files and they could not be fetched) | not_started (it ended before writing one
+                    line of its log), "seconds": n, "crash": pc_read summary}
 
 Success = the log shows the game finished loading its resources (the sound engine started and the
 block atlas was built - both happen on the way to the title screen), the process is still alive
@@ -22,6 +24,7 @@ this with a fake game on a scratch folder. No path is bound at import.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -31,10 +34,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
 from client.agent import pc_read
+from client.agent.journal import Refused
 from client.agent.pc_base import _game_env, _spawn, close_game, log_since
 from client.proc import NO_WINDOW
 
@@ -43,6 +48,13 @@ ANNOUNCE = {
     "en": "I'll open Minecraft to the main menu to check everything works, then close it myself.",
     "es": "Voy a abrir Minecraft hasta el menú para comprobar que todo funciona y lo cierro yo solo.",
 }
+# Combo's look (0.2.3): the same opening, and a picture of the game's own window at the menu, said before it opens
+ANNOUNCE_LOOK = {
+    "pt": "Vou abrir o Minecraft até o menu e olhar a tela dele pra conferir, e fecho sozinho em seguida.",
+    "en": "I'll open Minecraft to the main menu and look at its screen to check, then close it myself.",
+    "es": "Voy a abrir Minecraft hasta el menú y mirar su pantalla para comprobar, y lo cierro yo solo.",
+}
+PICTURE_MAX_B64 = 600_000   # well under the server's 1 MB message
 MENU_MARKS = ("Sound engine started", "Created: ")  # "Created: 1024x512x4 minecraft:textures/atlas/blocks.png-atlas"
 FAIL_MARKS = pc_read._LOG_FAIL_MARKS
 OFFLINE_NAME = "Ombri"
@@ -124,7 +136,8 @@ def load_version(launcher_dir: Path, version_id: str) -> dict:
             merged["libraries"].append(lib)
     tl = launcher_dir / "versions" / version_id / "TLauncherAdditional.json"
     jar_id = chain[0].get("jar") or chain[-1].get("id") or version_id
-    if (launcher_dir / "versions" / version_id / f"{version_id}.jar").is_file():
+    own = launcher_dir / "versions" / version_id / f"{version_id}.jar"
+    if own.is_file() and own.stat().st_size > 0:  # Fabric's installer (and Ombri's) leaves an empty one until the first Play
         jar_id = version_id
     elif tl.is_file():
         try:
@@ -145,6 +158,74 @@ def _maven_path(name: str) -> str | None:
     if "@" in version:
         version, ext = version.split("@", 1)
     return f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}{classifier}.{ext}"
+
+
+LIBRARY_HOSTS = ("https://maven.fabricmc.net/", "https://libraries.minecraft.net/")
+LIBRARY_MAX_BYTES = 30_000_000
+
+
+def _fetch_library(url: str, sha1: str | None) -> bytes:
+    """One library the way the launcher gets it: from its own host, SHA-1 checked."""
+    from urllib.request import Request
+
+    from client.mod_install import USER_AGENT, _open
+
+    def get(address: str, most: int) -> bytes:
+        with _open(Request(address, headers={"User-Agent": USER_AGENT})) as r:
+            if not str(r.geturl()).startswith(LIBRARY_HOSTS):
+                raise ValueError("host")
+            data = r.read(most + 1)
+        if len(data) > most:
+            raise ValueError("size")
+        return data
+    if not url.startswith(LIBRARY_HOSTS):
+        raise ValueError("host")
+    want = (sha1 or get(url + ".sha1", 200).decode("ascii").split()[0]).lower()
+    data = get(url, LIBRARY_MAX_BYTES)
+    if hashlib.sha1(data).hexdigest() != want:
+        raise ValueError("hash")
+    return data
+
+
+def add_libraries(journal, launcher_dir: Path, missing: list[tuple[str, Path, str | None]], fetch=None) -> None:
+    """The missing files, every one recorded in the task's journal before it lands (Desfazer takes them back; the
+    launcher downloads them again at the next Play). All are fetched first, so a dead internet writes nothing."""
+    if journal is None:
+        raise Refused("no_yes")
+    journal.permit()
+    root = journal.launcher_at(launcher_dir)
+    got = [(to, (fetch or _fetch_library)(url, sha1)) for url, to, sha1 in missing]
+    for to, data in got:
+        to.parent.mkdir(parents=True, exist_ok=True)
+        part = to.with_name(f".{to.name}.{uuid.uuid4().hex[:8]}.ombri-tmp")  # ours alone: never another program's file
+        try:
+            part.write_bytes(data)
+            try:
+                journal.place(root, part, to.relative_to(launcher_dir).as_posix())
+            except Refused as e:
+                if e.code != "exists":  # the launcher put it there meanwhile: theirs stays
+                    raise
+        finally:
+            part.unlink(missing_ok=True)
+
+
+def missing_libraries(launcher_dir: Path, version: dict) -> list[tuple[str, Path, str | None]]:
+    """(url, where it goes, sha1) of each library this version needs, that is not there and whose host is known.
+    A Fabric profile never played has none of Fabric's: the launcher downloads them at the first Play (owner's trial,
+    2026-12-22: the check then blamed the mods it had just installed)."""
+    libs, out = (launcher_dir / "libraries").resolve(), []
+    for lib in version["libraries"]:
+        if not _rule_ok(lib.get("rules")) or lib.get("natives"):
+            continue
+        art = (lib.get("downloads") or {}).get("artifact") or {}
+        rel = art.get("path") or _maven_path(str(lib.get("name", "")))
+        if not rel:
+            continue
+        url = str(art.get("url") or (str(lib.get("url") or "").rstrip("/") + "/" + rel))
+        to = (libs / rel).resolve()
+        if libs in to.parents and not to.is_file() and url.startswith(LIBRARY_HOSTS):
+            out.append((url, to, art.get("sha1") or lib.get("sha1")))
+    return out
 
 
 def classpath(launcher_dir: Path, version: dict, natives_dir: Path) -> list[Path]:
@@ -278,18 +359,38 @@ def _new_crash_report(game_dir: Path, start: float) -> bool:
     return folder.is_dir() and any(p.stat().st_mtime >= start - 1 for p in folder.glob("crash-*.txt"))
 
 
+def _picture(proc, grab) -> str | None:
+    """The game window at the menu, base64; None when there is no window in front or it is too big."""
+    import base64
+    try:
+        if grab is None:
+            from client.capture import capture_process_window_jpeg  # noqa: PLC0415 - Windows only, only for a look
+            grab = capture_process_window_jpeg
+        data = grab(proc.pid)
+    except Exception:  # noqa: BLE001 - no picture is an honest "can't tell", never a failed check
+        return None
+    text = base64.b64encode(data).decode("ascii") if isinstance(data, (bytes, bytearray)) else None
+    return text if text and len(text) <= PICTURE_MAX_B64 else None
+
+
 def launch_check(game_dir: str | Path, version_id: str | None = None, *, announce, language: str = "pt",
                  launcher_dir: str | Path | None = None, running_check=None, spawn=None, close=None,
                  java: str | Path | None = None, timeout_s: float = TIMEOUT_S, settle_s: float = SETTLE_S,
-                 poll_s: float = 0.5, clock=time.monotonic, wall=time.time, sleep=time.sleep) -> dict:
-    """Open, watch, close. `version_id`: None = the profile the player used last."""
+                 poll_s: float = 0.5, clock=time.monotonic, wall=time.time, sleep=time.sleep,
+                 look: bool = False, grab=None, shader=None, fetch_library=None, journal=None) -> dict:
+    """Open, watch, close. `version_id`: None = the profile the player used last. `look`: at the menu, before closing,
+    a JPEG of the game's own window (base64, "picture"); `grab(pid) -> bytes` (default capture_process_window_jpeg)."""
     root = Path(game_dir).resolve()
     ldir = Path(launcher_dir).resolve() if launcher_dir else (
         root if (root / "launcher_profiles.json").is_file() else pc_read.default_launcher_dir())
     started = clock()
 
     def result(kind: str, ok: bool = False, crash: dict | None = None) -> dict:
-        return {"main_menu": ok, "result": kind, "seconds": int(clock() - started), "crash": crash}
+        out = {"main_menu": ok, "result": kind, "seconds": int(clock() - started), "crash": crash}
+        if ok and shader:
+            from client.agent.changes import shader_on
+            out["shader_on"] = shader_on(root, shader, text)
+        return out
 
     game_open, _launcher_open = running_check() if running_check else pc_read.minecraft_running()
     if game_open:
@@ -306,6 +407,12 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
     java_path = Path(java) if java else find_java(ldir, (version.get("javaVersion") or {}).get("component"))
     if java_path is None:
         return result("no_java")
+    missing = missing_libraries(ldir, version)
+    if missing:
+        try:
+            add_libraries(journal, ldir, missing, fetch_library)
+        except (OSError, ValueError, IndexError, Refused):
+            return result("files_missing")  # the ones that landed are in the journal: undone with the rest
     natives = Path(tempfile.mkdtemp(prefix="ombri-natives-")).resolve()
     assert Path(tempfile.gettempdir()).resolve() in natives.parents, natives
     try:
@@ -313,7 +420,8 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
             argv = build_command(root, ldir, version_id, natives, java_path)
         except (ValueError, KeyError, OSError, zipfile.BadZipFile):
             return result("no_version")
-        announce(ANNOUNCE.get(language, ANNOUNCE["pt"]))  # before any window opens
+        said = ANNOUNCE_LOOK if look else ANNOUNCE
+        announce(said.get(language, said["pt"]))  # before any window opens
         start_wall = wall()
         try:
             proc = (spawn or _spawn)(argv, root)
@@ -322,17 +430,19 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
         log = root / "logs" / "latest.log"
         menu_at = None
         outcome = "timeout"
+        picture = None
         try:
             while clock() - started < timeout_s:
                 text = log_since(log, start_wall)
                 if any(m in text for m in FAIL_MARKS):
-                    outcome = "mod_error" if ("Incompatible mod" in text or "Mod resolution" in text) else "crash"
+                    outcome = "mod_error" if any(m in text for m in ("Incompatible mod", "Mod resolution",
+                                                                      "Missing or unsupported mandatory")) else "crash"
                     break
                 if _new_crash_report(root, start_wall):
                     outcome = "crash"
                     break
                 if proc.poll() is not None:
-                    outcome = "crash"
+                    outcome = "crash" if log_since(log, start_wall) else "not_started"
                     break
                 if menu_at is None and all(m in text for m in MENU_MARKS):
                     menu_at = clock()
@@ -340,11 +450,14 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
                     outcome = "ok"
                     break
                 sleep(poll_s)
+            if outcome == "ok" and look:
+                picture = _picture(proc, grab)
         finally:
             (close or close_game)(proc)
         if outcome == "ok":
-            return result("ok", ok=True)
-        summary = pc_read.crash_summary(root)
+            return {**result("ok", ok=True), **({"picture": picture} if look and picture else {}),
+                    **({"picture_missing": True} if look and not picture else {})}
+        summary = pc_read.crash_summary(root) if outcome != "not_started" else {}  # an older report is not this one's
         return result(outcome, crash=summary if summary.get("found") else None)
     finally:
         shutil.rmtree(natives, ignore_errors=True)  # our own temp folder, proven above

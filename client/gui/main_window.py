@@ -48,14 +48,14 @@ from client.gui import hints as hints_mod, indicator, motion, pane_store
 from client.gui.build_pane import GuideKeeper
 from client.gui.chat_view import CHAT_W, ChatView
 from client.gui.fonts import HEADING_FAMILY, ensure_fonts_loaded
-from client.gui.orb import HALO_STATES, breathing_scale, draw_sphere, draw_thinking_halo, sphere_image, state_color
+from client.gui.orb import HALO_STATES, breathing_scale, draw_combo_mark, draw_sphere, draw_thinking_halo, sphere_image, state_color
 from client.gui import recipe_strip
 from client.gui.pixel_sky import PixelSky, is_minecraft
 from client.gui.recipe_strip import RecipeOverlay
 from client.gui.settings_panel import SettingsPanel
 from client.gui.shadow import HEAD_CY, HEAD_RX, HEAD_RY
 from client.gui.speaking import make_design
-from client.gui.ui_texts import UI, ui
+from client.gui.ui_texts import MODE_NAME, UI, ui
 from client.gui.widgets import (  # noqa: F401 - the palette and helpers lived here until 2026-11-21; still exported
     ACCENT, BAR, BG, CARD, CHIP_TEXT, CONTROL, OK_GREEN, QSS, RADIUS, TEXT, TEXT_2, TEXT_3, WARN_AMBER, WINDOW_H,
     WINDOW_W, _card, _label, animate_on_hover, line_icon, set_chevron,
@@ -74,6 +74,7 @@ class OrbWidget(QWidget):
         self.setFixedSize(box, box)
         self._radius, self._ring, self._glow = radius, ring, glow
         self.state = "idle"
+        self.combo_on = False
         self._halo_radius = halo or (ring + 4 if ring else None)
         self._halo = 0.0
         self._speaking = make_design()
@@ -126,6 +127,8 @@ class OrbWidget(QWidget):
             reach = min(1.0, dist / 250.0) / dist
             indicator.draw(p, c, self._radius * 2, self.state, t, level=self._level,
                            look=(v.x() * reach, v.y() * reach))
+            if self.combo_on:
+                draw_combo_mark(p, c, self._radius)
             p.end()
             return
 
@@ -137,6 +140,8 @@ class OrbWidget(QWidget):
                 draw_thinking_halo(q, c, self._halo_radius, state_color("pensando"), t, self._halo)
 
         self._speaking.paint(p, c, self._halo_radius, t, self.state, draw_orb, self.width(), self.devicePixelRatioF())
+        if self.combo_on:
+            draw_combo_mark(p, c, self._radius)
         p.end()
 
 
@@ -164,6 +169,11 @@ class TitleBar(QWidget):
         self.beta = _label("beta", size=12, color=TEXT_3)
         row.addWidget(self.beta)
         row.addStretch(1)
+        self.combo_button = QPushButton()
+        self.combo_button.setObjectName("small")
+        self.combo_button.setCheckable(True)
+        self.combo_button.hide()
+        row.addWidget(self.combo_button)
         self.min_btn = self._button("minus")
         self.close_btn = self._button("close")
         row.addWidget(self.min_btn)
@@ -308,6 +318,7 @@ class MainWindow(QWidget):
     chat_toggled = Signal(bool)  # the chat opened / closed (ui_process loads the links on open)
     # The Build pane (client/gui/build_pane.py): where it is now (id, layer, listing),
     # a build clicked in its list, the "Construir" button (fetch the list).
+    combo_requested = Signal(bool)
     guide_state_changed = Signal(str, int, bool)
     guide_open_requested = Signal(str)
     guide_list_requested = Signal()
@@ -329,6 +340,8 @@ class MainWindow(QWidget):
         self.game: str | None = None
         self.usage: tuple[int, int] | None = None
         self.notes_enabled = False  # the server listed "notes" (features)
+        self.combo_enabled = False
+        self.combo_on = False
         self.guide_enabled = False  # the server listed "build_guide" (features): the "Construir" button
         self.view = "ombri"  # one of VIEWS: what the home column shows
         self.chat_open = False  # the chat beside the home column (remembered across hide-to-tray)
@@ -354,6 +367,8 @@ class MainWindow(QWidget):
         outer.setSpacing(0)
         self.titlebar = TitleBar(self)
         self.titlebar.hide_requested.connect(self._hide_to_tray)
+        self.titlebar.combo_button.clicked.connect(
+            lambda *_: self.combo_requested.emit(self.titlebar.combo_button.isChecked()))
         outer.addWidget(self.titlebar)
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -765,8 +780,14 @@ class MainWindow(QWidget):
             color = TEXT_2 if self.state in ("idle", "pausado") else ACCENT
         else:
             color = state_color(self.state).name()
-        self.s_orb.set_state(self.state)
-        self.w_orb.set_state(self.state)
+        for orb in (self.s_orb, self.w_orb):
+            orb.combo_on = self.combo_enabled and self.combo_on
+            orb.set_state(self.state)
+        button = self.titlebar.combo_button
+        button.setVisible(self.combo_enabled)
+        button.setChecked(self.combo_on)
+        button.setText(f"{MODE_NAME}: {ui(L, 'combo_on' if self.combo_on else 'combo_off')}")
+        button.setToolTip(ui(L, "combo_tip", name=MODE_NAME))
         self.s_state.setText(ui(L, f"state_{self.state}"))
         self.s_state.setStyleSheet(f'font-family: "{HEADING_FAMILY}"; font-size: 22px; font-weight: 600; color: {color};')
         self.s_hint.setText(ui(L, f"hint_{self.state}", **kw))
@@ -959,10 +980,15 @@ class MainWindow(QWidget):
     # ------------------------------------------------------------------ notes
     def set_features(self, features: list) -> None:
         names = {str(f) for f in features}
+        self.combo_enabled = "combo" in names
         self.notes_enabled = "notes" in names
         self.guide_enabled = "build_guide" in names
         self.settings.set_share_available("share_questions" in names)
         self._refresh()  # drops the notes view when the feature is gone
+
+    def set_combo(self, on: bool) -> None:
+        self.combo_on = on is True
+        self._refresh()
 
     def set_notes(self, items: list[dict], error: str = "") -> None:
         self.notes = [n for n in items if isinstance(n, dict)]

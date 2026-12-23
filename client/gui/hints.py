@@ -1,6 +1,6 @@
 """client/gui/hints.py - one-line contextual hints that teach the player what
 to do (owner, 2026-11-24): the first time a new thing appears, a line in the
-player's language ("Diga \"outra\" pra ver mais, ou \"essa\" pra fixar")
+player's language ("Diga \"outra\" pra ver mais, ou \"essa\" pra escolher")
 along the bottom of the thing itself, fading on its own, with a "não mostrar
 de novo" tick. Each hint shows at most MAX_SHOWS times, then never again;
 remembered locally per hint id (`hints.json` next to the pane's files - a
@@ -53,9 +53,9 @@ from client.gui.fonts import BODY_FAMILY, ensure_fonts_loaded
 
 HINTS = {
     "pane_open": {
-        "pt": "Diga \"outra\" pra ver mais, ou \"essa\" pra fixar",
-        "en": "Say \"another\" to see more, or \"this one\" to pin it",
-        "es": "Di \"otra\" para ver más, o \"esa\" para fijarla",
+        "pt": "Diga \"outra\" pra ver mais, ou \"essa\" pra escolher",
+        "en": "Say \"another\" to see more, or \"this one\" to pick it",
+        "es": "Di \"otra\" para ver más, o \"esa\" para elegirla",
     },
     "pane_step": {
         "pt": "Diga \"próxima camada\" pra avançar, \"volta\" pra voltar",

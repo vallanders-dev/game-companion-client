@@ -414,7 +414,7 @@ class LayerGrid(QWidget):
         self._timer.timeout.connect(self._tick)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
-    def set_build(self, build: dict, max_width: int, lang: str = "pt") -> None:
+    def set_build(self, build: dict, max_width: int, lang: str = "pt", min_cell: int = 8) -> None:
         self._layers = layer_rows(build)
         self._colors = block_colors(build.get("palette") or {})
         self._lang = lang
@@ -425,7 +425,7 @@ class LayerGrid(QWidget):
                 self._names[str(ch)] = str(forms[0] if forms else spec.get("block") or ch)
         self._rows = max((len(r) for r in self._layers), default=0)
         self._cols = max((len(row) for r in self._layers for row in r), default=0)
-        self._cell = max(8, min(CELL_MAX, (max_width - 16) // max(1, self._cols)))
+        self._cell = max(min_cell, min(CELL_MAX, (max_width - 16) // max(1, self._cols)))
         self.setFixedSize(self._cols * self._cell + 16, self._rows * self._cell + 16)
         self._from = None
         self.update()

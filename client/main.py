@@ -70,9 +70,9 @@ from client.capture import (
     remember_game_for_foreground,
     resolve_spoken_game,
 )
-from client import brewing_icons, build_assets, game_context, last_played, mod_install, play_history, texts, voices
+from client import brewing_icons, build_assets, build_progress, game_context, last_played, mod_install, play_history, texts, voices
 from client.config import (DEFAULT_SERVER_URL, FALLBACK_SERVER_URLS, load_client_settings, load_follow_up_seconds, load_spotify_connected,
-                           load_saved_voice, load_voice_commands, save_token)
+                           load_combo, load_saved_voice, load_voice_commands, save_token)
 from client.fixed_audio import (
     FillerPlayer, load_fillers, load_line, mark_answer_started, play_before_answer, play_line, wait_line_allowed,
 )
@@ -151,6 +151,7 @@ MODS_PENDING_S = 600.0
 _SKIN: dict = {"png": "", "name": "", "model": "classic", "launcher": "", "at": 0.0}
 # The skin last saved, for "Colocar" (client/skin_install.py): its bytes, name, model, thumbnail, file.
 _SKIN_SAVED: dict = {}
+_CHANGED = {"at": 0.0}  # the last mod change outside a job (time.monotonic): a later "desfaz" is not the job's
 # A yes kept until the Minecraft Launcher closes, one per kind ("skin": "Colocar";
 # "fabric": the profile after the mods went in), also on disk (client/pending_writes.py).
 _WAITS: dict = {"skin": None, "fabric": None}
@@ -217,18 +218,18 @@ def _mic_busy():
             voice.set_mode(previous)
 
 
-def _record(settings, live=None, on_speech=None, finish=None, on_pause=None) -> bytes | None:
+def _record(settings, live=None, on_speech=None, finish=None, on_pause=None, mute_cue=False) -> bytes | None:
     with _mic_busy():
-        return _record_now(settings, live, on_speech, finish, on_pause)
+        return _record_now(settings, live, on_speech, finish, on_pause, mute_cue)
 
 
-def _record_now(settings, live=None, on_speech=None, finish=None, on_pause=None) -> bytes | None:
+def _record_now(settings, live=None, on_speech=None, finish=None, on_pause=None, mute_cue=False) -> bytes | None:
     return record_until_silence(
         silence_hang=settings.mic_silence_hang, max_duration=settings.mic_max_duration,
         min_duration=settings.mic_min_duration, vad_threshold=settings.mic_vad_threshold,
         speech_pad_ms=settings.mic_speech_pad_ms, no_speech_timeout=settings.mic_no_speech_timeout,
         smart_turn=getattr(settings, "smart_turn", True), live=live, on_speech=on_speech, finish=finish,
-        on_pause=on_pause,
+        on_pause=on_pause, mute_cue=mute_cue,
     )
 
 
@@ -373,7 +374,7 @@ def _listen_for_follow_up(settings, triggers: list, seconds: float,
             min_duration=settings.mic_min_duration,
             vad_threshold=max(settings.mic_vad_threshold, FOLLOW_UP_VAD_THRESHOLD),
             speech_pad_ms=settings.mic_speech_pad_ms, no_speech_timeout=seconds,
-            start_tone=False, abort=key_pressed, min_speech_onset=onset,
+            start_tone=False, cue=True, mute_cue=True, abort=key_pressed, min_speech_onset=onset,
             smart_turn=getattr(settings, "smart_turn", True), live=live,
         )
     live_id = _live_result(live, wav, heard)
@@ -751,7 +752,7 @@ def _remember_note(session: ServerSession, settings, game: str, barge: "BargeInW
             speaker.wait_spoken()  # the mic opens after the question, not over it
         print(t("answer_yes_no"))
         _UI.state("ouvindo")
-        reply = _record(settings)
+        reply = _record(settings, mute_cue=True)  # a yes or no: never Ombri's own "Yes?"
         _UI.state("pensando")
         return reply
 
@@ -845,7 +846,7 @@ def _offer_recap(session: ServerSession, settings, game: str, barge: "BargeInWat
     def record_reply() -> bytes | None:
         print(t("answer_yes_no"))
         _UI.state("ouvindo")
-        reply = _record(settings)
+        reply = _record(settings, mute_cue=True)  # a yes or no: never Ombri's own "Yes?"
         _UI.state("pensando")
         return reply
 
@@ -909,13 +910,23 @@ def _guide_field() -> dict:
     # "gallery": this app's in-game window shows the builds' list as pictures, one
     # at a time (owner 2026-12-19); "shown" the one on screen ("quero essa")
     if _GUIDE["id"]:
-        return {"id": _GUIDE["id"], "layer": _GUIDE["layer"], "gallery": True}
+        on = _PANE.get("guide") if isinstance(_PANE.get("guide"), dict) else {}
+        view = on.get("view") if on.get("id") == _GUIDE["id"] and on.get("view") in ("plan", "photo") else "photo"
+        # "view": the window's Foto | Planta side ("mostra a planta" by voice, owner 2026-12-19)
+        return {"id": _GUIDE["id"], "layer": _GUIDE["layer"], "gallery": True, "view": view}
+    # "saved": where the player stopped in each build, this PC's record (client/build_progress.py):
+    # "continua a construção" and opening one of them again start there (owner 2026-12-19)
+    try:
+        saved = build_progress.for_turn(_pending_dir())
+    except (OSError, ValueError):
+        saved = {}
+    extra = {"saved": saved} if saved else {}
     if _GUIDE["list"]:
         on = _PANE.get("gallery") if isinstance(_PANE.get("gallery"), dict) else {}
         # the one on screen ("quero essa") and its neighbours ("próxima" / "anterior")
         return {"list": True, "gallery": True, **{k: on[k] for k in ("shown", "next", "prev")
-                                                  if isinstance(on.get(k), str) and on[k]}}
-    return {"gallery": True}
+                                                  if isinstance(on.get(k), str) and on[k]}, **extra}
+    return {"gallery": True, **extra}
 
 
 def _visual_field() -> dict | None:
@@ -1366,6 +1377,7 @@ def _mods_install(index) -> None:
             return
         game_dir, launcher, target = _MODS["game_dir"], _MODS["launcher"], _MODS["target"]
         _MODS.update(busy=True)
+    _CHANGED["at"] = time.monotonic()
     lang = voices.get(_voice).language
     _UI.mods_state("installing")
 
@@ -1543,6 +1555,21 @@ def _pane_command(cmd: str) -> None:
                          name="pane-fullscreen-line", daemon=True).start()
 
 
+def _remember_progress(gid: str, layer: int, was: str | None) -> None:
+    """Where the player stopped, kept on this PC (client/build_progress.py, owner 2026-12-19): every
+    layer the window shows is saved; a build closed on its last layer was finished, so it is
+    forgotten (nothing to resume)."""
+    try:
+        if gid and layer > 0:
+            build_progress.save(_pending_dir(), gid, layer)
+        elif was and not gid and _LAST_OPEN.get("id") == was:
+            total = int(_LAST_OPEN.get("layers") or 0)
+            if total and build_progress.layer_of(_pending_dir(), was) >= total:
+                build_progress.forget(_pending_dir(), was)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
 def _apply_guide_message(body: dict) -> None:
     """A `guide` message - the server's (inside an ask turn) or one built here
     from a REST click-open: the pane gets it, and the mirror follows at once,
@@ -1562,6 +1589,8 @@ def _apply_guide_message(body: dict) -> None:
         if action == "open":
             _fetch_guide_assets(body)
     elif action == "close":
+        if body.get("done") is True and body.get("id"):
+            build_progress.forget(_pending_dir(), str(body["id"]))  # the last layer was done: finished
         _GUIDE.update(id=None, layer=0, list=False)
     elif action == "list":
         _GUIDE.update(id=None, layer=0, list=True)
@@ -1685,6 +1714,7 @@ def _guide_command(cmd: str) -> None:
         gid = parts[1][:64] if len(parts) > 1 else ""
         was = _GUIDE["id"]
         _GUIDE.update(id=gid or None, layer=layer, list=len(parts) > 3 and parts[3] == "list")
+        _remember_progress(gid, layer, was)
         _sync_guide_words()
         if gid and gid != was and _LAST_OPEN.get("id") == gid:
             _fetch_guide_assets(dict(_LAST_OPEN))  # the orb put the window back: the pictures not yet here come now
@@ -1703,9 +1733,12 @@ def _guide_command(cmd: str) -> None:
                     raise ServerError("offline")
                 data = session.get_build_guide(cmd.removeprefix("guide_open:")[:64], language)
                 body = {k: data[k] for k in ("id", "name", "layers", "materials", "build", "materials_by_layer", "hints",
-                                             "shot", "shots")
+                                             "shot", "shots", "plan")
                         if k in data}
-                _apply_guide_message({"action": "open", "command": "click", "layer": 1, **body})
+                # where the player stopped in this build, if anywhere (client/build_progress.py)
+                saved = build_progress.layer_of(_pending_dir(), str(body.get("id") or ""))
+                start = max(1, min(saved, int(body.get("layers") or 1))) if saved else 1
+                _apply_guide_message({"action": "open", "command": "click", "layer": start, **body})
         except ServerError as exc:
             telemetry(f"  (guia indisponível: {exc})")
             _UI.guide({"action": "error", "error": str(exc)})
@@ -2182,7 +2215,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                     no_screen_reason=no_screen_reason if screenshot is None else "")
                 # a second press (F8, the pad, the chat's mic) ends the take now (speed step 4a)
                 wav = _record(settings, live, on_speech=_speech_heard(early), finish=_finish_on_press(press_enders),
-                              on_pause=_speculate_on_pause(speculator, live))
+                              on_pause=_speculate_on_pause(speculator, live),
+                              mute_cue=_AGENT is not None and (_AGENT.asking() or _AGENT.can_undo()))
                 live_id = _live_result(live, wav)
                 heard_live = live.final if live is not None else None
                 _UI.state("pensando" if wav else "idle")
@@ -2196,9 +2230,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                             print(t("empty_question"))
                             print("-" * 48)
                             continue
-            if not wav and spoken_text is None:
-                print(t("no_voice_type"))
-                question_text = _prompt(t("question_prompt"))
+            # nothing heard: said below, then back to waiting. Never input() here: it is deaf to F8
         else:
             question_text = scene
             if typed_screen:  # the typed question asks about the screen: the same capture as a key press
@@ -2211,7 +2243,9 @@ def cmd_ask(_args: argparse.Namespace) -> int:
 
         # An agent task on (client/agent_session.py): a "sim" / "só os mods" / "cancelar" heard (or typed)
         # while its plan waits is the reply, not a question; anything else stays a question.
-        agent_reply = _AGENT.heard(question_text or heard_live or "") if _AGENT is not None and (_AGENT.active or _AGENT.undo_asked()) else None
+        # "desfaz" after a job is its Desfazer button, unless a skin or a mod changed after it.
+        agent_reply = _AGENT.heard(question_text or heard_live or "", max(_SKIN["at"], _CHANGED["at"])) if (
+            _AGENT is not None and (_AGENT.active or _AGENT.undo_asked() or _AGENT.can_undo())) else None
         if agent_reply:
             if typed_chat:  # the typed reply's bubble gets its one-line answer
                 from client.gui.ui_texts import ui as _ui_text
@@ -2325,11 +2359,16 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 return _CHAT.wait_confirm(voices.get(_voice).language, cancel)
             print(t("answer_yes_no"))
             _UI.state("ouvindo")
-            reply = _record(settings)
+            reply = _record(settings, mute_cue=True)  # a yes or no: never Ombri's own "Yes?"
             _UI.state("pensando")
             return reply
 
         history_sent = play_history.snapshot()
+        # Task messages arrive on the same socket before the answer speaker has finished draining.
+        held_voice = (_AGENT.voice if _AGENT is not None and not typed_chat
+                      and session.supports("combo") and load_combo() else None)
+        if held_voice is not None:
+            held_voice.hold_for_answer(True)
         try:
             result = session.ask(
                 turn_id, game, wav_bytes=None if live_id else wav, question_text=question_text,
@@ -2343,11 +2382,13 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                 guide=_guide_field(), on_guide=_apply_guide_message,
                 game_context=_game_context_field(game),
                 visual=_visual_field(), on_visual=_apply_visual_message,
-                mods=_mods_field(), on_mods=_apply_mods_message,
+                mods={**_mods_field(), "combo_offer": session.supports("combo") and _AGENT is not None
+                      and not _AGENT.active and not _AGENT.undo_asked()}, on_mods=_apply_mods_message,
                 skin=_skin_field(), on_skin=_apply_skin_message,
                 agent=_AGENT is not None,
                 music=_MUSIC.turn_field() if session.supports("music") else None,
                 on_music=lambda body: music_result(turn_id, body, _MUSIC),
+                on_combo=_UI.combo_state,
                 on_detail=_UI.chat_stage,  # "skin_draw" / "skin_review" / "skin_edit": the chat's work phrases
                 early_frame=early,
             )
@@ -2365,6 +2406,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             if barge is not None:
                 barge.disarm()
             audio_out.close()
+            if held_voice is not None:
+                held_voice.hold_for_answer(False)
             print("-" * 48)
             continue
         play_history.after_turn(result, history_sent)
@@ -2404,6 +2447,10 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             audio_out.close(drain=True)
             if cancel.is_set():  # barge-in landed during the drain itself
                 pending_fired = barge.fired if barge is not None else None
+        if held_voice is not None:
+            if cancel.is_set():
+                held_voice.stop()
+            held_voice.hold_for_answer(False)
         if barge is not None:
             barge.disarm()
         _UI.state("idle")
@@ -2413,6 +2460,8 @@ def cmd_ask(_args: argparse.Namespace) -> int:
         _UI.chat_done(str(outcome or "failed"))
         if outcome == "agent" and _AGENT is not None:
             _AGENT.expect()  # the server starts the task right after this turn: its card and voice follow
+            if not game:
+                no_game = True  # wait in prompt_scene(), which opens the mic when the plan asks; the silent wait doesn't
         if probe_turn:
             if outcome == "empty_question":  # nothing was said: no question back about a game
                 print("-" * 48)
@@ -2662,6 +2711,12 @@ def _on_ui_command(cmd: str) -> None:
             _PAUSED.clear()
         _UI.paused(_PAUSED.is_set())
         print(t("paused" if _PAUSED.is_set() else "resumed"))
+    elif cmd in ("combo:on", "combo:off"):
+        if _SESSION is not None and _SESSION.supports("combo"):
+            from client.config import save_combo
+            on = cmd == "combo:on"
+            save_combo(on)
+            _UI.combo_state(on)
     elif cmd == "settings":
         # Not sent by the current UI (since 2026-11-21 the settings are a panel of
         # the main window, client/gui/settings_panel.py); kept for an older UI build.

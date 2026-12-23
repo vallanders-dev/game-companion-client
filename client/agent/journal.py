@@ -178,6 +178,17 @@ class Journal:
         if launcher_too and launcher_open:
             raise Refused("launcher_open")  # it writes its own launcher_profiles.json over ours when it closes
 
+    def launcher_at(self, folder: Path) -> str:
+        """The root name for the launcher's files at `folder` (a game folder of its own has them elsewhere)."""
+        folder = Path(folder).resolve()
+        for name in ("launcher", "game"):
+            if self.roots[name] == folder:
+                return name
+        if any(e["root"] == "launcher" for e in self.entries):
+            raise Refused("folder", "another launcher folder")
+        self.roots["launcher"] = safe_root(folder)
+        return "launcher"
+
     # ---- storage ----------------------------------------------------------------------------------
     def path(self, root: str, rel: str) -> Path:
         return self.roots[root] / _check_rel(rel)
@@ -276,6 +287,18 @@ class Journal:
         self._record(entry, lambda: os.replace(src, dst))
         return dict(entry)
 
+    def move(self, root: str, src_rel: str, dst_rel: str) -> dict:
+        """One file moved to where nothing is (put_back: out of .ombri-antigos); undo moves it back."""
+        self.permit()
+        src, dst = self.path(root, src_rel), self.path(root, dst_rel)
+        if not src.is_file():
+            raise Refused("missing", src.name)
+        if dst.exists():
+            raise Refused("exists", dst.name)
+        entry = {"op": "move", "root": root, "from": _check_rel(src_rel), "to": _check_rel(dst_rel), "sha": sha256_of(src)}
+        self._record(entry, lambda: os.replace(src, dst))
+        return dict(entry)
+
     # ---- undo -------------------------------------------------------------------------------------
     def _keep_aside(self, path: Path) -> None:
         """A file undo is about to replace or take away: kept in .ombri-antigos/desfeitos, never deleted."""
@@ -292,7 +315,8 @@ class Journal:
             return {"undone": 0, "kept_aside": 0, "problems": [], "already": True, "complete": True}
         if not force:
             if self.running_check is None:  # a crashed game's error window, or the launcher: Ombri closes them itself
-                self.pack.clear_leftovers(launcher=any(e["root"] == "launcher" for e in self.entries))
+                self.pack.clear_leftovers(launcher=any(
+                    e["root"] == "launcher" and not str(e.get("path")).startswith("libraries/") for e in self.entries))
             # the game holds its jars and rewrites options.txt on exit; the launcher rewrites its profiles
             self.check_running(launcher_too=any(e["root"] == "launcher" and e.get("path") == "launcher_profiles.json"
                                                 for e in self.entries))

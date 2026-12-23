@@ -180,6 +180,15 @@ def load_share_questions() -> bool:
     return _read_user_settings().get("share_questions") is True
 
 
+def load_combo() -> bool:
+    """The player's switch, read fresh for every turn."""
+    return _read_user_settings().get("combo") is True
+
+
+def save_combo(on: bool) -> None:
+    save_user_settings(combo=on is True)
+
+
 def share_questions_unasked() -> bool:
     return not isinstance(_read_user_settings().get("share_questions"), bool)
 

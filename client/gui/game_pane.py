@@ -78,12 +78,13 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QS
 from client import video_player
 from client.gui import chat_view, hints as hints_mod, indicator, motion, pane_store
 from client.gui import overlay as ov
-from client.gui.build_pane import (ASSETS, CELL_MAX, FADE_MS, FRAME_MS, GLASS, LayerGrid,
+from client.gui.build_pane import (ASSETS, FADE_MS, FRAME_MS, GLASS,
                                    RoundButton, _alpha, _RippleLayer, block_colors, card_order,
                                    layer_rows, merge_materials,
                                    reduced_motion)
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
 from client.gui.orb import draw_sphere, state_color
+from client.gui.plan_grid import PlanGrid
 from client.gui.shadow import HEAD_CY, HEAD_RX, HEAD_RY
 from client.gui.ui_texts import ui
 from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
@@ -532,18 +533,77 @@ class _ShotBox(QWidget):
         p.end()
 
 
-class _GuideView(QWidget):
-    """The layer guide at pane size: the step's real screenshot - or, without
-    one, the grid (square, as tall as the pane allows) - on the left, the
-    hint and the materials on the right."""
+class PlanSwitch(QWidget):
+    """"Foto | Planta" over the layer (owner 2026-12-19): one click flips the view. `toggled`
+    gives "photo" or "plan"; hidden when the build has no photos (the plan is all there is)."""
+
+    toggled = Signal(str)
+    H = 26
 
     def __init__(self) -> None:
         super().__init__()
-        self.grid = LayerGrid()
-        self.grid.setParent(self)
+        self.view = "photo"
+        self.labels = ("Foto", "Planta")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(self.H)
+
+    def set_texts(self, photo: str, plan: str) -> None:
+        self.labels = (photo, plan)
+        f = self.font()
+        f.setPixelSize(12)
+        from PySide6.QtGui import QFontMetrics
+        fm = QFontMetrics(f)
+        self.setFixedWidth(max(fm.horizontalAdvance(t) for t in self.labels) * 2 + 48)
+        self.update()
+
+    def set_view(self, view: str) -> None:
+        self.view = "plan" if view == "plan" else "photo"
+        self.update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        view = "photo" if event.position().x() < self.width() / 2 else "plan"
+        if view != self.view:
+            self.set_view(view)
+            self.toggled.emit(view)
+        event.accept()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_alpha(PLATE, PLATE_A))
+        p.drawRoundedRect(r, 8, 8)
+        half = r.width() / 2
+        lit = QRectF(r.x() + 3 + (half if self.view == "plan" else 0), r.y() + 3, half - 6, r.height() - 6)
+        p.setBrush(QColor(ACCENT))
+        p.drawRoundedRect(lit, 6, 6)
+        f = p.font()
+        f.setPixelSize(12)
+        for i, text in enumerate(self.labels):
+            on = (i == 1) == (self.view == "plan")
+            f.setBold(on)
+            p.setFont(f)
+            p.setPen(QColor("#FFFFFF" if on else TEXT_2))
+            p.drawText(QRectF(r.x() + i * half, r.y(), half, r.height()), Qt.AlignmentFlag.AlignCenter, text)
+        p.end()
+
+
+class _GuideView(QWidget):
+    """The layer guide at pane size: on the left the step's real screenshot or its measured plan
+    (PlanSwitch over them; the plan alone when the build has no photos - never the old grid), on
+    the right the hint and the materials."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.plan_grid = PlanGrid()
+        self.plan_grid.setParent(self)
         self.shot = _ShotBox()
         self.shot.setParent(self)
         self.shot.hide()
+        self.switch = PlanSwitch()
+        self.switch.setParent(self)
+        self.switch.toggled.connect(self._switched)
         self.hint = _label(size=12, color=TEXT_2)
         self.hint.setParent(self)
         self.hint.setWordWrap(True)
@@ -552,17 +612,20 @@ class _GuideView(QWidget):
         self.materials.setParent(self)
         self.build: dict | None = None
         self.lang = "pt"
+        self.view = "photo"  # the player's pick, kept from layer to layer and build to build
         self._colors: dict[str, QColor] = {}
         self._mats: list[dict] = []
 
-    def set_build(self, build: dict, lang: str) -> None:
+    def set_build(self, build: dict, lang: str, plan: dict | None = None) -> None:
         self.build, self.lang = build, lang
         self._colors = block_colors(build.get("palette") or {})
-        self._fit_grid()
+        self.plan_grid.set_build(build, plan, lang)
+        self.switch.set_texts(ui(lang, "plan_tab_photo"), ui(lang, "plan_tab_plan"))
+        self._place()
 
     def set_layer(self, layer: int, materials: list[dict], hint: str, animate: bool,
                   shot: QImage | None = None, waiting: str = "") -> None:
-        self.grid.set_layer(layer, animate)
+        self.plan_grid.set_layer(layer)
         self._mats = list(materials)
         self.materials.set_materials(self._mats, self._colors)
         self.hint.setText(hint)
@@ -570,13 +633,36 @@ class _GuideView(QWidget):
         self.set_shot(shot, waiting)
 
     def set_shot(self, shot: QImage | None, waiting: str = "") -> None:
-        """The step's screenshot takes the grid's place while there is one;
-        `waiting` (the server has it, it is on its way): a waiting box, not
-        the grid (owner 2026-12-19). The grid only when no picture will come."""
+        """The step's screenshot, or `waiting` (the server has it, it is on its way: a waiting box).
+        No picture at all: the plan, and no switch."""
         self.shot.set_image(shot, waiting)
-        has = not self.shot.image.isNull() or bool(self.shot.waiting)
-        self.shot.setVisible(has)
-        self.grid.setVisible(not has)
+        self._apply_view()
+
+    def set_view(self, view: str) -> None:
+        """"plan" / "photo": the switch, a click or a spoken "mostra a planta"."""
+        self.view = "plan" if view == "plan" else "photo"
+        self.switch.set_view(self.view)
+        self._apply_view()
+
+    def _switched(self, view: str) -> None:
+        self.view = view
+        self._apply_view()
+
+    @property
+    def photo_possible(self) -> bool:
+        return not self.shot.image.isNull() or bool(self.shot.waiting)
+
+    @property
+    def showing(self) -> str:
+        """What the left side shows now: "photo" or "plan"."""
+        return "photo" if self.view == "photo" and self.photo_possible else "plan"
+
+    def _apply_view(self) -> None:
+        photo = self.showing == "photo"
+        self.shot.setVisible(photo)
+        self.plan_grid.setVisible(not photo)
+        self.switch.setVisible(self.photo_possible)
+        self.switch.set_view(self.showing)
         self._place()
 
     @property
@@ -586,32 +672,24 @@ class _GuideView(QWidget):
     @property
     def shows_box(self) -> bool:
         """The picture's box is up: a picture, or the wait for one."""
-        return self.has_shot or bool(self.shot.waiting)
-
-    def _fit_grid(self) -> None:
-        if self.build is None or self.width() < 40:
-            return
-        rows = layer_rows(self.build)
-        n_rows = max((len(r) for r in rows), default=1) or 1
-        n_cols = max((len(row) for r in rows for row in r), default=1) or 1
-        side_w = int(self.width() * 0.56)
-        cell = max(5, min(CELL_MAX, (side_w - 16) // n_cols, (self.height() - 16) // n_rows))
-        layer = self.grid._layer
-        self.grid.set_build(self.build, cell * n_cols + 16, self.lang)
-        self.grid.set_layer(layer, animate=False)
-        self._place()
+        return self.showing == "photo"
 
     def _place(self) -> None:
-        if self.shows_box:
+        top = 0
+        if not self.switch.isHidden():
+            self.switch.move(0, 0)
+            top = PlanSwitch.H + 6
+        avail_h = max(20, self.height() - top)
+        if self.showing == "photo":
             # the picture: up to 60% of the width, as tall as the pane allows, its own aspect
-            sw = min(int(self.width() * 0.60), int(self.height() * self.shot.aspect()))
+            sw = min(int(self.width() * 0.60), int(avail_h * self.shot.aspect()))
             sh = int(sw / self.shot.aspect())
-            self.shot.setGeometry(0, max(0, (self.height() - sh) // 2), max(20, sw), max(12, sh))
+            self.shot.setGeometry(0, top + max(0, (avail_h - sh) // 2), max(20, sw), max(12, sh))
             x = self.shot.width() + 10
         else:
-            g = self.grid
-            g.move(0, max(0, (self.height() - g.height()) // 2))
-            x = g.width() + 10
+            pw = max(120, int(self.width() * 0.60))
+            self.plan_grid.setGeometry(0, top, pw, avail_h)
+            x = pw + 10
         w = max(20, self.width() - x)
         hint_h = 0
         if self.hint.text() and not self.hint.isHidden():  # (isVisible() is False while the pane is still hidden)
@@ -620,7 +698,6 @@ class _GuideView(QWidget):
         self.materials.setGeometry(x, hint_h + (6 if hint_h else 0), w, max(0, self.height() - hint_h - (6 if hint_h else 0)))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
-        self._fit_grid()
         self._place()
         super().resizeEvent(event)
 
@@ -1038,6 +1115,7 @@ class GamePane(QWidget):
         self.guide_layer = 0
         self.guide_total = 0
         self.guide_build: dict | None = None
+        self.guide_plan: dict | None = None  # the server's plan numbers (rulers' box, sizes)
         self.materials_by_layer: list[list[dict]] = []
         self.hints: list[str] = []
         self.shots_coming: set[str] = set()  # the open build's shots the server has and that are not here yet
@@ -1137,6 +1215,7 @@ class GamePane(QWidget):
         self.pages = QStackedWidget(self.body)
         self.pages.setStyleSheet("background: transparent;")
         self.guide_view = _GuideView()
+        self.guide_view.switch.toggled.connect(lambda _view: self._emit_state())  # "mostra a foto" knows the side
         self.image_view = _ImageView()
         self.video_view = _VideoView()
         self.pages.addWidget(self.guide_view)
@@ -1298,7 +1377,7 @@ class GamePane(QWidget):
             "query": self.query, "style": list(self.style),
         }
         if self.guide_id:
-            out["guide"] = {"id": self.guide_id, "layer": self.guide_layer}
+            out["guide"] = {"id": self.guide_id, "layer": self.guide_layer, "view": self.guide_view.showing}
         if self.kind == "gallery" and self.gallery:
             shown = self.gallery[self.gallery_index]
             out["title"] = str(shown.get("name") or "")
@@ -1364,7 +1443,8 @@ class GamePane(QWidget):
             self._leave_video()
             self.kind = "guide"
             self.folded = False
-            self.guide_view.set_build(build, self.lang)
+            self.guide_plan = msg.get("plan") if isinstance(msg.get("plan"), dict) else None
+            self.guide_view.set_build(build, self.lang, self.guide_plan)
             self._show_guide_layer(animate=False)
             self._open(animate=True)
             self.coach.show("pane_step", self.guide_view, self.lang)
@@ -1375,6 +1455,9 @@ class GamePane(QWidget):
             if self.guide_build is None or str(msg.get("id") or self.guide_id) != self.guide_id:
                 return
             self.follow_guide(self.guide_id, int(msg.get("layer") or self.guide_layer), False)
+            if msg.get("view") in ("plan", "photo"):  # "mostra a planta" / "mostra a foto"
+                self.guide_view.set_view(str(msg["view"]))
+                self._emit_state()
             if spoken:
                 self.pulse()
         elif action == "close":

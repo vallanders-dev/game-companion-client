@@ -34,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import threading
 import time
 import urllib.error
@@ -99,8 +100,20 @@ def check_plan(plan) -> list[dict]:
 
 # ---------------------------------------------------------------- the network (stubbed by the harness)
 
+def _tls() -> ssl.SSLContext:
+    """Windows' certificates plus certifi's. Windows fetches a root only when one of its own programs needs it and Python
+    never asks, so cdn.modrinth.com failed on a PC that had not seen its issuer yet (2026-12-22)."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except (ImportError, OSError):
+        pass   # Windows' list alone, as before
+    return ctx
+
+
 def _open(req, timeout=TIMEOUT_S):
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 - https URLs checked by the callers
+    return urllib.request.urlopen(req, timeout=timeout, context=_tls())  # noqa: S310 - https URLs checked by the callers
 
 
 def http_json(url: str, body: dict | None = None):

@@ -39,6 +39,7 @@ _LAUNCHERS = {name for name, _marks in game_context.LAUNCHER_MARKS} | {"official
 # the game's own first lines: Fabric and Quilt name both; Forge / NeoForge print their arguments
 _LOG_LOADER_RE = re.compile(r"Loading Minecraft (\S+) with (Fabric|Quilt) Loader", re.I)
 _LOG_FML_RE = re.compile(r"--fml\.mcVersion[,\s]+([0-9][\w.-]*)", re.I)
+_LOG_FORGE_RE = re.compile(r"--version[,\s]+([0-9][\w.]*)-(forge|neoforge)-[\w.-]+", re.I)   # Forge 26.3 has no --fml.mcVersion
 _LOG_TIME_RE = re.compile(r"^\[(?:\d{1,2}\w{3}\d{4} )?(\d\d):(\d\d):(\d\d)")
 
 
@@ -163,6 +164,8 @@ def read_log(game_dir: str | Path) -> dict | None:
         if m:
             version = game_context.java_version_from_id(m.group(1))
             loader = "neoforge" if "neoforge" in text.lower() else "forge"
+        elif m := _LOG_FORGE_RE.search(text):
+            version, loader = game_context.java_version_from_id(m.group(1)), m.group(2).lower()
     return {"started": started, "version": version, "loader": loader if version else None}
 
 

@@ -259,6 +259,40 @@ def resolve_version_id(launcher_dir: Path, profile: dict) -> str:
     return vid
 
 
+_LIB_LOADERS = (("net.neoforged:neoforge:", "neoforge"), ("net.minecraftforge:forge:", "forge"),
+                ("net.fabricmc:fabric-loader:", "fabric"), ("org.quiltmc:quilt-loader:", "quilt"))
+
+
+def version_facts(launcher_dir: Path, version_id: str) -> tuple[str | None, str | None]:
+    """(loader, game version) of a launcher version. The id says it for the usual names ("fabric-loader-0.19.5-26.3",
+    "1.21.1-forge-52.0.40"); a renamed one ("ttt", "Mods local": the owner's Forge profiles, 2026-12-20) is read from
+    its own JSON: the loader's library ("net.minecraftforge:forge:26.4.1-68.0.1") and inheritsFrom. Loader None =
+    vanilla or unknown."""
+    loader, version = game_context.loader_from_id(version_id), game_context.java_version_from_id(version_id)
+    vid, depth = version_id, 0
+    while vid and (loader is None or version is None) and depth < 5:
+        if not re.fullmatch(r"[\w.\-+ ]{1,100}", vid):
+            break
+        try:
+            doc = json.loads((launcher_dir / "versions" / vid / f"{vid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            break
+        if not isinstance(doc, dict):
+            break
+        for lib in doc.get("libraries") or []:
+            name = str(lib.get("name") or "") if isinstance(lib, dict) else ""
+            for prefix, kind in _LIB_LOADERS:
+                if name.startswith(prefix):
+                    loader = loader or kind
+                    if kind == "forge" and version is None:  # forge:<game>-<forge>[:classifier]
+                        version = game_context.java_version_from_id(name[len(prefix):].split(":")[0].split("-")[0])
+        parent = doc.get("inheritsFrom")
+        if version is None and isinstance(parent, str):
+            version = game_context.java_version_from_id(parent)
+        vid, depth = parent if isinstance(parent, str) else None, depth + 1
+    return loader, version
+
+
 def default_ram_gb(launcher_dir: Path, version_id: str) -> float:
     """What the launcher gives a profile with no javaArgs: the -Xmx of the version's own
     "default-user-jvm" (26.x: 4 GB), else the launcher's old 2 GB."""
@@ -400,12 +434,13 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
     mods_dir = root / "mods"
     kind = launcher_kind(root)
     ram = (ram_gb_of(current["java_args"]) or default_ram_gb(ldir, version_id)) if current else None
+    loader, game_version = version_facts(ldir, version_id) if version_id else (None, None)
     info = {
         "edition": "java",
         "found": root.is_dir() and ((root / "options.txt").is_file() or (root / "versions").is_dir()),
         "launchers_found": launchers_found(root),
-        "loader": game_context.loader_from_id(version_id) or ("vanilla" if version_id else None),
-        "version": game_context.java_version_from_id(version_id),
+        "loader": loader or ("vanilla" if version_id else None),
+        "version": game_version,
         "running": bool(game_open),
         "launcher_open": bool(launcher_open),
         **({"error_window": True} if crashed else {}),
@@ -416,8 +451,8 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
         "java_args": f"-Xmx{int(ram)}G" if ram and float(ram).is_integer() else None,
         "launcher_ram_set": bool(current and ram_gb_of(current["java_args"])),
         "profiles": [{"profile": profile_handle(p["key"]),
-                      "loader": game_context.loader_from_id(p["resolved"]) or ("vanilla" if p["resolved"] else None),
-                      "version": game_context.java_version_from_id(p["resolved"]),
+                      "loader": version_facts(ldir, p["resolved"])[0] or ("vanilla" if p["resolved"] else None),
+                      "version": version_facts(ldir, p["resolved"])[1],
                       "ram_gb": ram_gb_of(p["java_args"]) or default_ram_gb(ldir, p["resolved"])}
                      for p in profiles[:5]],
         "mod_count": sum(1 for _ in mods_dir.glob("*.jar")) if mods_dir.is_dir() else 0,
@@ -459,6 +494,28 @@ def jar_info(path: Path) -> dict:
     return info
 
 
+def _forge_toml(text: str) -> dict:
+    """id, version, side, depends and the minecraft range of a Forge/NeoForge mods.toml; {} when it won't parse."""
+    import tomllib  # noqa: PLC0415
+    try:
+        doc = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return {}
+    mods = doc.get("mods") if isinstance(doc.get("mods"), list) else []
+    first = mods[0] if mods and isinstance(mods[0], dict) else {}
+    mod_id = first.get("modId") if isinstance(first.get("modId"), str) else None
+    deps = (doc.get("dependencies") or {}).get(mod_id, []) if isinstance(doc.get("dependencies"), dict) else []
+    deps = [d for d in deps if isinstance(d, dict)] if isinstance(deps, list) else []
+    mc = next((d.get("versionRange") for d in deps if d.get("modId") == "minecraft"), None)
+    need = [str(d.get("modId")) for d in deps if d.get("modId") not in ("minecraft", "forge", "neoforge", None)
+            and (d.get("mandatory") is True or str(d.get("type", "")).lower() == "required")]
+    sides = {str(d.get("side", "")).upper() for d in deps if d.get("modId") in ("minecraft", "forge", "neoforge")}
+    version = first.get("version") if isinstance(first.get("version"), str) else None
+    return {"id": mod_id, "version": None if version and "${" in version else version,
+            "side": "client" if sides == {"CLIENT"} else ("server" if sides == {"SERVER"} else "both"),
+            "depends": sorted(need)[:20], "minecraft": mc if isinstance(mc, str) else None}
+
+
 def _jar_info(path: Path) -> dict:
     info = {"id": None, "version": None, "side": None, "depends": [], "loader": None}
     try:
@@ -480,8 +537,12 @@ def _jar_info(path: Path) -> dict:
                     info["depends"] = sorted(str(d) for d in deps if d and str(d) not in
                                              ("minecraft", "java", "fabricloader", "quilt_loader"))[:20]
                     return info
-            if "META-INF/mods.toml" in names or "META-INF/neoforge.mods.toml" in names:
-                info["loader"] = "forge"
+            for member, loader in (("META-INF/neoforge.mods.toml", "neoforge"), ("META-INF/mods.toml", "forge")):
+                if member in names:
+                    info["loader"] = loader
+                    if z.getinfo(member).file_size <= MAX_MOD_JSON:
+                        info.update(_forge_toml(z.read(member).decode("utf-8", errors="replace")))
+                    return info
     except (OSError, zipfile.BadZipFile, ValueError, KeyError, AttributeError):
         pass
     return info
@@ -522,7 +583,9 @@ def installed_detail(game_dir: str | Path | None = None) -> dict:
 
 _LOG_FAIL_MARKS = ("Incompatible mods found", "Incompatible mod set", "Mod resolution failed",
                    "Mod resolution encountered", "---- Minecraft Crash Report ----",
-                   "Exception in thread \"main\"", "Failed to start Minecraft", "Could not execute entrypoint")
+                   "Exception in thread \"main\"", "Failed to start Minecraft", "Could not execute entrypoint",
+                   # Forge / NeoForge (real Forge 26.3, 2026-12-20): a missing mod, then its own crash report
+                   "Missing or unsupported mandatory dependencies", "Mod Loading has failed")
 
 
 def _report_excerpt(text: str) -> str:

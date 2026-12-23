@@ -406,6 +406,7 @@ class Ui:
         self.window.hidden_to_tray.connect(self._hidden)
         # "Minhas notas" (docs/player_notes.md): the window asks, main.py
         # answers with a "notes" message after calling the server.
+        self.window.combo_requested.connect(lambda on: _send("combo:on" if on else "combo:off"))
         self.window.notes_requested.connect(lambda: _send("notes_list"))
         self.window.note_delete_requested.connect(lambda note_id: _send("notes_delete:" + note_id))
         self.window.game_pick_requested.connect(self.open_picker)
@@ -676,7 +677,13 @@ class Ui:
         elif kind == "show":
             self.window.show_and_raise()
         elif kind == "features":
+            from client.config import load_combo
             self.window.set_features(msg.get("list") or [])
+            self.window.set_combo(load_combo())
+            self.overlay.set_combo(self.window.combo_enabled and self.window.combo_on)
+        elif kind == "combo_state":
+            self.window.set_combo(msg.get("on") is True)
+            self.overlay.set_combo(self.window.combo_enabled and self.window.combo_on)
         elif kind == "notes":
             self.window.set_notes(msg.get("items") or [], str(msg.get("error") or ""))
         elif kind == "games":

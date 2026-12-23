@@ -281,7 +281,8 @@ class BuildCard(QFrame):
             # no taller than the picture it stands in for: a tall grid pushed the card over the input
             g = self.grid
             if g._rows * g._cell + 16 > SHOT_H:
-                g.set_build(k.build or {}, 16 + g._cols * max(8, (SHOT_H - 16) // max(1, g._rows)), L)
+                cell = max(4, (SHOT_H - 16) // max(1, g._rows))  # a deep build (19 rows) gets cells under 8 px here
+                g.set_build(k.build or {}, 16 + g._cols * cell, L, min_cell=cell)
         self.title.set_full(k.name)
         self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:26px; font-weight:700;"
                             f" color:{ACCENT}'>{k.layer}</span>"

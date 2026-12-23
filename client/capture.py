@@ -130,7 +130,8 @@ def _keyboard():
 # --------------------------------------------------------------------------- #
 # Screenshot
 # --------------------------------------------------------------------------- #
-def capture_screenshot_jpeg(max_width: int = _MAX_WIDTH, region: dict | None = None) -> bytes:
+def capture_screenshot_jpeg(max_width: int = _MAX_WIDTH, region: dict | None = None,
+                            not_own: frozenset[int] = frozenset()) -> bytes:
     """Grab ``region`` (an mss-style ``{"left", "top", "width", "height"}``
     dict) if given, else the whole primary monitor, and return downscaled
     JPEG bytes. The real turn-taking code calls `capture_game_window_jpeg()`
@@ -146,7 +147,7 @@ def capture_screenshot_jpeg(max_width: int = _MAX_WIDTH, region: dict | None = N
         raw = sct.grab(area)
 
     img = Image.frombytes("RGB", raw.size, raw.rgb)
-    _mask_own_windows(img, area)
+    _mask_own_windows(img, area, own_window_rects(not_own) if not_own else None)
     if img.width > max_width:
         height = round(img.height * max_width / img.width)
         resample = getattr(Image, "Resampling", Image).LANCZOS
@@ -183,9 +184,10 @@ def _is_video_window(hwnd) -> bool:
     return title.startswith("Ombri video") or "ombri-player.html" in title
 
 
-def own_window_rects() -> list[dict]:
+def own_window_rects(exclude: frozenset[int] = frozenset()) -> list[dict]:
     """Screen rects of every visible, non-minimized top-level window of
-    Ombri's own processes."""
+    Ombri's own processes. `exclude`: a child that is not Ombri (the game Ombri
+    opened for a check is a child too: live 2026-12-19, its picture came out black)."""
     pids = OWN_WINDOW_PIDS | {os.getpid()}
     try:  # a venv's pythonw.exe is a launcher: the real UI interpreter is its child
         import psutil
@@ -197,6 +199,7 @@ def own_window_rects() -> list[dict]:
                 pass
     except ImportError:
         pass
+    pids -= set(exclude)
     rects: list[dict] = []
     try:
         import win32gui
@@ -1225,6 +1228,38 @@ def log_capture_failure(exc: BaseException) -> None:
         CAPTURE_LOG_PATH.write_text("".join(old[-(CAPTURE_LOG_MAX_LINES - 1):]) + line, encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
+
+
+def capture_process_window_jpeg(pid: int, max_width: int = 960) -> bytes:
+    """The visible top-level window of process `pid` (the game Ombri itself opened for a check, Combo's look), cropped
+    to its bounds. Only when that window is in front: anything covering it would be in the picture, so then it raises
+    and there is no picture. Ombri's own windows are blacked out as in every capture."""
+    import win32gui
+    import win32process
+
+    found: list = []
+
+    def visit(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd):
+            if win32process.GetWindowThreadProcessId(hwnd)[1] == pid and win32gui.GetWindowText(hwnd):
+                found.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    if not found:
+        raise RuntimeError("no window")
+    hwnd = found[0]
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:  # noqa: BLE001 - Windows may refuse; the check below decides
+        pass
+    time.sleep(0.3)
+    if win32gui.GetForegroundWindow() != hwnd:
+        raise RuntimeError("not in front")
+    rect = _window_bounds(hwnd)
+    if rect is None:
+        raise RuntimeError("no bounds")
+    return capture_screenshot_jpeg(max_width=max_width, region=rect, not_own=frozenset({pid}))
 
 
 def capture_game_window_jpeg(aliases_path: Path, max_width: int = _MAX_WIDTH) -> bytes:

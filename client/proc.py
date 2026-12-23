@@ -10,6 +10,8 @@ import os
 
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW; GUI programs ignore it
 
+OWN_GAMES: set[int] = set()  # games Ombri itself opened to check a job: never a session the gamer played
+
 
 def own_python_flags() -> int:
     """For a copy of Ombri itself whose output belongs in the console Ombri was started from

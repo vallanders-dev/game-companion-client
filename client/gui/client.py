@@ -186,6 +186,9 @@ class HudClient:
         "Minhas notas" page on. Sent after each connect."""
         self._send({"type": "features", "list": sorted(str(f) for f in features)})
 
+    def combo_state(self, on: bool) -> None:
+        self._send({"type": "combo_state", "on": on is True})
+
     def games(self, names: list[str]) -> None:
         """The answer to the UI's "games_list" command: names for the game
         picker's list (typing any other name still works)."""

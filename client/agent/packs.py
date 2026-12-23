@@ -1,7 +1,7 @@
 """client/agent/packs.py - the games this app has a pack for (client/agent/pc_base.py says what a pack is).
 
 Adding one: a module here with PACK = a subclass of pc_base.PcPack, and a line in PACKS. The server's side is
-server/agent_packs/. Steps: docs/agentic/BUILD_ARCHITECTURE.md, "How to add the next game".
+server/agent_packs/. Steps: docs/agentic/NEXT_GAME.md.
 """
 from __future__ import annotations
 

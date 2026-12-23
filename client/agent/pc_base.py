@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from client.anticheat_games import ANTICHEAT_EXE_STEMS
-from client.proc import NO_WINDOW
+from client.proc import NO_WINDOW, OWN_GAMES
 
 MAX_TEXT_READ = 4 * 1024 * 1024  # the end of a log or report read at most
 SUMMARY_LINES = 60
@@ -216,8 +216,10 @@ def _game_env() -> dict[str, str]:
 
 
 def _spawn(argv: list[str], cwd: Path):
-    return subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, env=_game_env())
+    OWN_GAMES.add(proc.pid)
+    return proc
 
 
 # ---- the game's folder ------------------------------------------------------------------------------

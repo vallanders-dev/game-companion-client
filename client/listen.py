@@ -59,6 +59,7 @@ _CONFIRM_GAP = 0.02  # seconds of silence between the two notes
 # "¿Sí?"), as (float32 samples, sample rate). Set by main.py via set_start_cue()
 # whenever the voice changes; None = the 880 Hz beep, as before.
 _START_CUE = None
+CUE_ECHO = 0.25  # seconds after the cue that a muted take still ignores: the speakers' delay
 
 
 def set_start_cue(pcm: bytes | None, rate: int) -> None:
@@ -472,11 +473,16 @@ def record_until_silence(
     on_speech=None,
     finish=None,
     on_pause=None,
+    cue: bool | None = None,
+    mute_cue: bool = False,
 ) -> bytes | None:
     """Record the mic until it goes quiet, then return WAV bytes.
 
-    The follow-up window (client/main.py) records with ``start_tone=False``
-    (no beep after every answer), ``abort`` (a callable polled every block;
+    ``cue``: Ombri's "Oi?" the moment the mic is live (default: with ``start_tone``). Every open mic says it
+    (owner, 2026-12-22). ``mute_cue``: the mic hears nothing until it has ended, for a take that may answer a
+    question: on speakers its echo is a word ("Yes?" alone would be the yes to a plan).
+
+    The follow-up window (client/main.py) records with ``start_tone=False`` and ``cue=True``, ``abort`` (a callable polled every block;
     True ends the recording at once with ``None`` - a key was pressed) and
     ``min_speech_onset`` (seconds of speech blocks needed before the take
     counts as speech, so a cough or a game sound doesn't open a paid turn).
@@ -591,10 +597,15 @@ def record_until_silence(
             # Same for both the ask-hotkey and remember-hotkey, since both
             # call this one function.
             cue_left = 0.0
-            if start_tone:
+            if start_tone if cue is None else cue:
                 cue_left = _play_start_cue()
+                no_speech_timeout += cue_left  # the wait starts when Ombri has finished saying it
+                if mute_cue:
+                    cue_left += CUE_ECHO
+            if start_tone:
                 print("  🎙️ Escutando...")
             speech_time = 0.0
+            best_prob = 0.0  # the surest the detector was that somebody spoke
             hold_reason = ""
             while True:
                 try:
@@ -605,6 +616,8 @@ def record_until_silence(
 
                 mono = data[:, 0] if data.ndim > 1 else data
                 mono = mono.copy()
+                if mute_cue and cue_left > 0:
+                    mono[:] = 0.0  # neither the take nor the live words get Ombri's own voice
                 blocks.append(mono)
                 elapsed += _BLOCK_SECONDS
                 elapsed_samples += len(mono)
@@ -628,6 +641,7 @@ def record_until_silence(
                     cue_left -= _BLOCK_SECONDS
                     prob = 0.0
 
+                best_prob = max(best_prob, float(prob))
                 if prob >= vad_threshold:
                     speech_time += _BLOCK_SECONDS
                     speech_detected = speech_detected or speech_time >= min_speech_onset
@@ -692,7 +706,8 @@ def record_until_silence(
                 if not speech_detected and elapsed >= no_speech_timeout and (
                         speech_time == 0.0 or silence_run >= 0.5):
                     if start_tone:
-                        print(f"  (nada falado em {elapsed:.1f}s)")
+                        peak = max((float(np.abs(b).max()) for b in blocks), default=0.0)  # 0.000 = a dead or muted mic
+                        print(f"  (nada falado em {elapsed:.1f}s; som mais alto {peak:.3f}, voz {best_prob:.2f})")
                     return None
                 if (turn_model is not None and speech_detected and not held and not opener
                         and elapsed >= max(min_duration, SMART_TURN_MIN_TAKE + silence_run)

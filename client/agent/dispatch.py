@@ -35,8 +35,16 @@ def _call(tool, args, root, journal, announce, ctx, game) -> dict:
     pack = packs.get(game)
     args = dict(args or {})
     try:
+        if tool == "undo_all":
+            # Combo's "Não consegui" (0.2.3): the server asks for everything back before it says so. The same journal
+            # and the same walls as the Desfazer button: not forced, so an open game or launcher refuses it and the
+            # gamer gets the button instead.
+            if journal is None or not journal.accepted:
+                raise Refused("no_yes")
+            res = journal.undo()
+            return {"ok": True, "result": {"complete": bool(res.get("complete")), "undone": int(res.get("undone") or 0)}}
         if tool in pack.reads:
-            return {"ok": True, "result": pack.read(tool, root, ctx)}
+            return {"ok": True, "result": pack.read(tool, root, {**ctx, "args": args})}
         if tool in pack.changes:
             if journal is None:
                 raise Refused("no_yes")
@@ -52,7 +60,7 @@ def _call(tool, args, root, journal, announce, ctx, game) -> dict:
             if pc_base.anticheat_in(root):
                 raise Refused("anticheat")
             _clear_leftovers(pack, ctx)
-            return {"ok": True, "result": pack.open_check(root, args, {**ctx, "announce": announce})}
+            return {"ok": True, "result": pack.open_check(root, args, {**ctx, "announce": announce, "journal": journal})}
         raise Refused("tool", str(tool)[:40])
     except TaskFailed as e:
         return _failed(e.kind, e.rollback)

@@ -106,7 +106,7 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from client.gui.global_keys import AsyncKeyPoller
 from client.gui import indicator
-from client.gui.orb import breathing_scale, draw_sphere, state_color
+from client.gui.orb import breathing_scale, draw_combo_mark, draw_sphere, state_color
 from client.gui.theme import DARK_THEME, Theme
 
 
@@ -379,6 +379,7 @@ class OverlayWindow(QWidget):
         super().__init__(parent)
 
         self.theme = theme
+        self.combo_on = False
         self.state = HudState.IDLE
         self._anchor_corner = CORNER
         self._native_setup_done = False
@@ -478,6 +479,10 @@ class OverlayWindow(QWidget):
         else:
             self._stop_presence_timers()
             self.setWindowOpacity(OPACITY_ATIVO)
+        self.update()
+
+    def set_combo(self, on: bool) -> None:
+        self.combo_on = on is True
         self.update()
 
     def set_game(self, name: str | None) -> None:
@@ -601,6 +606,8 @@ class OverlayWindow(QWidget):
             ring.setAlphaF(0.45)
             indicator.draw(painter, outer.center(), diameter, key, self._anim_phase, level=beat, calm=True,
                       backing=_parse_color(self.theme.surface_fill), ring=ring if self._click_through else None)
+            if self.combo_on:
+                draw_combo_mark(painter, outer.center(), diameter / 2)
             painter.end()
             return
         draw_sphere(painter, outer.center(), ORB_SPHERE_RADIUS * breathing_scale(key, self._anim_phase),
@@ -608,6 +615,8 @@ class OverlayWindow(QWidget):
                     # Click-through cue: the main window's quiet ring (thin, solid, the orb's own colour at
                     # 25%), shown only while active. Replaced the coral dashed ring (owner, 2026-11-14).
                     ring_radius=outer.width() / 2 if self._click_through else None)
+        if self.combo_on:
+            draw_combo_mark(painter, outer.center(), ORB_SPHERE_RADIUS)
 
         painter.end()
 

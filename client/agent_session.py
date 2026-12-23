@@ -45,10 +45,25 @@ STOP = {"não", "nao", "cancelar", "cancela", "cancele", "para", "pare", "parar"
         "agora não", "no", "nope", "cancel", "stop", "never mind", "not now",
         "cancela todo", "detente", "déjalo", "ahora no"}
 CLICKS = ("yes", "only_mods", "no", "cancel", "undo")
+# "desfaz", said while the card shows Desfazer (owner, 2026-12-22: the button is not the only way). Whole lines only:
+# "volta" or "como desfazer?" alone may be about the game, so they stay questions.
+_UNDO_WORDS = {
+    "desfaz", "desfaça", "desfaca", "desfazer", "volta tudo", "volta como estava", "volta como era", "volta ao que era",
+    "volta tudo como estava", "deixa como estava", "bota como estava", "coloca como estava",
+    "volta do jeito que estava", "deixa do jeito que estava",
+    "undo", "revert", "put it back", "put it back how it was", "put everything back", "change it back",
+    "deshaz", "deshacer", "deshazlo", "vuelve como estaba", "déjalo como estaba", "dejalo como estaba",
+    "deja todo como estaba", "ponlo como estaba"}
+_UNDO_BEFORE = ("pode", "quero", "quero que você", "agora", "não gostei", "nao gostei", "então", "you can", "please",
+                "i want to", "i didn't like it", "now", "puedes", "quiero", "ahora", "no me gustó", "no me gusto")
+_UNDO_AFTER = ("isso", "tudo", "tudo isso", "aí", "ai", "pra mim", "agora", "essa mudança", "essas mudanças", "a mudança",
+               "as mudanças", "o que você fez", "o que vc fez", "it", "that", "this", "it all", "everything", "all of it",
+               "the change", "the changes", "what you did", "for me", "now", "eso", "esto", "todo", "el cambio",
+               "los cambios", "lo que hiciste", "ahora")
 
 PCM_BYTES_S = 48_000  # 24 kHz mono s16le
 PROGRESS_KEYS = ("looking", "pc_specs", "installed_list", "game_info", "crash_summary", "curated_search",
-                 "curated_versions", "still")
+                 "curated_versions", "still", "wait_close", "opening", "opening_2")
 
 
 def _norm(text: str) -> str:
@@ -67,6 +82,23 @@ def classify(text: str) -> str | None:
     if t in STOP:
         return "no"
     return _said_together(t)
+
+
+def undo_said(text: str) -> bool:
+    """The whole line asks to undo ("desfaz isso, por favor"). Closed lists: one word outside them = not an undo.
+    "Desfaz?" is a question, like "sim?" is."""
+    if "?" in (text or ""):
+        return False
+    t = _norm(text)
+    for polite in _POLITE:
+        t = re.sub(rf"^{polite}\b|\b{polite}$", "", t).strip()
+    for before in sorted(_UNDO_BEFORE, key=len, reverse=True):
+        if t.startswith(before + " "):
+            t = t[len(before) + 1:]
+            break
+    if t in _UNDO_WORDS:
+        return True
+    return any(t.endswith(" " + after) and t[:-len(after) - 1] in _UNDO_WORDS for after in _UNDO_AFTER)
 
 
 _POLITE = ("por favor", "please", "obrigado", "obrigada", "gracias", "thanks")
@@ -214,9 +246,11 @@ class AgentVoice:
         self._main: deque = deque()
         self._progress = None
         self._wake = threading.Event()
+        self._answer_playing = False
         self._cut = threading.Event()
         self._stream: LineStream | None = None  # the one being spoken
         self.log: list[dict] = []
+        self.on_said = None  # (entry) after each line, said or not: the app's own log (a line nobody heard left no trace)
         self.speaking = False
         self._quiet_since: float | None = None  # when the last line ended; None = nothing said yet
         threading.Thread(target=self._run, name="agent-voice", daemon=True).start()
@@ -258,8 +292,17 @@ class AgentVoice:
         with self._lock:
             return not self._main and self._progress is None and not self.speaking
 
+    def hold_for_answer(self, playing: bool) -> None:
+        """Keep receiving lines while the answer plays. A newer line can still replace waiting progress."""
+        with self._lock:
+            self._answer_playing = playing
+        if not playing:
+            self._wake.set()
+
     def _next(self):
         with self._lock:
+            if self._answer_playing:
+                return None
             if self._main:
                 item = self._main.popleft()
             else:
@@ -291,6 +334,11 @@ class AgentVoice:
                     entry["ended"] = self._quiet_since = self._clock()
                     self.speaking = False
                     self.log.append(entry)
+                    if self.on_said is not None:
+                        try:
+                            self.on_said(entry)
+                        except Exception:  # noqa: BLE001 - a log line never stops the voice
+                            pass
                     if item.get("done") is not None:
                         item["done"].set()
 
@@ -437,8 +485,13 @@ class AgentSession:
         self._journal_factory = journal_factory
         self._clock = clock
         self._telemetry = telemetry or (lambda line: None)
+        if telemetry is not None:  # the key and whether it was heard, never the words
+            self.voice.on_said = lambda e: self._telemetry(
+                f"  [agente] fala {e['key']}: {'dita' if e['voiced'] else 'SEM VOZ'} "
+                f"(esperou {e['started'] - e['asked']:.1f} s, durou {e['ended'] - e['started']:.1f} s)")
         self._lock = threading.RLock()
         self._ask: AskDue | None = None        # the question being said, or said and not listened for yet
+        self._result_at = 0.0                  # when the last job ended: "desfaz" is about the newest change
         self._undo_asked = 0.0                 # when "Quer que eu desfaça?" was said: only then is a "sim" its answer
         self.ask_due = AskTrigger(self)
         self._send_lock = threading.Lock()
@@ -475,6 +528,12 @@ class AgentSession:
         c = self.card
         return (c is not None and c.phase == "result" and c.undo_offered and bool(self._undo_asked)
                 and self._clock() - self._undo_asked < self.UNDO_ASK_S)
+
+    def can_undo(self, newer: float = 0.0) -> bool:
+        """The card shows Desfazer, and nothing else changed the game since that job. `newer`: when the last skin or mod
+        change outside a job happened (time.monotonic): after one, "desfaz" is not about the old job."""
+        c = self.card
+        return c is not None and c.phase == "result" and c.undo_offered and self._result_at > newer
 
     def asking(self) -> bool:
         return self.waiting_reply or self.undo_asked()
@@ -579,11 +638,18 @@ class AgentSession:
         self._note("recv", type=mtype, key=msg.get("key"), n=msg.get("n"), state=msg.get("state"))
         with self._lock:
             card = self.card
+            if card is not None and card.task_id != task_id and card.phase == "plan" and mtype == "agent_result" \
+                    and msg.get("outcome") == "limit":
+                self._begin(task_id, str(msg.get("job", "")))  # the server dropped that plan for the new words, then hit
+                card = self.card                               # the day's limit: a yes to the old card would do nothing
             if card is None or card.task_id != task_id:
                 if mtype in ("agent_progress", "agent_plan", "agent_pc_call") or (
                         mtype == "agent_result" and card is None):
                     self._begin(task_id, str(msg.get("job", "")))   # a task the server started from a question
                     card = self.card
+                elif mtype == "agent_result" and msg.get("outcome") in ("busy", "limit"):
+                    self._not_started(msg)
+                    return True
                 else:
                     return True  # another task's stray message
             if mtype == "agent_progress":
@@ -594,6 +660,8 @@ class AgentSession:
                 self._on_step(msg)
             elif mtype == "agent_result":
                 self._on_result(msg)
+            elif mtype == "agent_undo_said":  # how the spoken undo ended, in the answers' voice
+                self.voice.say("main", "undo", str(msg.get("say") or ""), self._audio(msg))
             elif mtype == "agent_audio":
                 self._on_audio(msg)
             elif mtype == "agent_pc_call":
@@ -613,12 +681,26 @@ class AgentSession:
 
     def _on_progress(self, msg: dict) -> None:
         card = self.card
-        if card.phase != "looking":
-            return  # a late line after the plan: the card already moved on
         key = str(msg.get("key") or "still")
+        if card.phase != "looking" and not (key in ("wait_close", "opening", "opening_2") and card.phase == "running"):
+            return  # a late line after the plan: the card already moved on. Only the yes given while playing
+            # (0.2.3) has one: "Combinado. Quando você fechar o jogo, eu aplico e confiro."
         card.progress = str(msg.get("say") or "")
         self._show()
         self.voice.say("progress", key if key in PROGRESS_KEYS else "still", card.progress, self._audio(msg))
+
+    def _not_started(self, msg: dict) -> None:
+        """A second job the server didn't start. Always said (owner's trial, 2026-12-22: four requests met silence); the
+        card stays the first job's, with its yes or its Desfazer. A plan still waiting: the mic opens for the yes again."""
+        card, say = self.card, str(msg.get("say") or "")
+        waiting = card.phase == "plan" and msg.get("outcome") == "busy"
+        card.note = say
+        self._show()
+        self._say_line("not_started", say, msg, asks=waiting)
+        try:
+            self.ui.remind(say)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_plan(self, msg: dict) -> None:
         card = self.card
@@ -659,14 +741,19 @@ class AgentSession:
                        "done": int(msg.get("done") or 0), "undo_available": msg.get("undo_available") is True,
                        "say": str(msg.get("say") or "")}
         card.phase = "result"
+        self._result_at = self._clock()
+        self._telemetry(f"  [agente] fim: {card.result['outcome']}")
         card.closed = True
         card.cancelling = False
         card.undo_offered = card.result["undo_available"] and self._undo_source() is not None
+        put_back = self.journal is not None and self.journal.undone and card.result["outcome"] == "not_verified"
         for s in card.steps:
             if s["state"] == "":
                 s["state"] = "skipped"
+            elif put_back and s["state"] == "done":
+                s["state"] = "undone"  # the server had it all put back before saying "Não consegui"
         self._show()
-        asks = card.result["outcome"] == "not_verified" and card.undo_offered  # "Quer que eu desfaça?"
+        asks = card.result["outcome"] in ("not_verified", "cancelled") and card.undo_offered  # "Quer que eu desfaça?"
         self._undo_asked = self._clock() if asks else 0.0
         self._say_line("result_" + card.result["outcome"], card.result["say"], msg, asks=asks)
         try:
@@ -707,6 +794,9 @@ class AgentSession:
 
     def _pc_reply(self, body: dict) -> None:
         """From a runner worker thread: the agent_pc_result goes out at once."""
+        res = body.get("result")
+        if isinstance(res, dict) and "main_menu" in res:
+            self._telemetry(f"  [agente] jogo aberto pra conferir: {res.get('result')} em {res.get('seconds')} s")
         self.send({"type": "agent_pc_result", **body})
 
     def _dir(self):
@@ -747,19 +837,24 @@ class AgentSession:
             elif card.phase in ("looking", "running") and action in ("cancel", "no"):
                 self._cancel()
 
-    def heard(self, text: str) -> str | None:
+    def heard(self, text: str, newer: float = 0.0) -> str | None:
         """A spoken (or typed) line while a task is on: what it was ("yes" | "only_mods" | "no" for a plan,
-        "cancel" for a running task) when it was a reply and was handled - the loop then starts no question -
+        "cancel" for a running task, "undo" after a job; `newer`: see can_undo) when it was a reply and was handled - the loop then starts no question -
         else None. Closed lists only; anything else stays a normal question."""
         if not text:
             return None
         with self._lock:
             card = self.card
+            if self.can_undo(newer) and undo_said(text):
+                self._undo_asked = 0.0
+                self._note("heard", choice="undo")
+                self._undo(spoken=True)
+                return "undo"
             if self.undo_asked():
                 choice = classify(text)
                 self._undo_asked = 0.0  # answered, or the talk moved on: a later "sim" is never this one's
                 if choice == "yes":
-                    self._undo()
+                    self._undo(spoken=True)
                 return choice if choice in ("yes", "no") else None
             if card is None or card.phase not in ("looking", "plan", "running"):
                 return None
@@ -820,8 +915,10 @@ class AgentSession:
             return self.journal
         return None
 
-    def _undo(self) -> None:
+    def _undo(self, spoken: bool = False) -> None:
+        """`spoken`: asked by voice, so the outcome is said too (the server has the line's audio), on every outcome."""
         card = self.card
+        self.voice.stop()
         journal = self._undo_source()
         card.phase = "undoing"
         card.note = ""
@@ -850,8 +947,18 @@ class AgentSession:
                     self.card.note = ui(self.lang, "agent_undo_game_open" if problem in ("game_running", "launcher_open")
                                         else "agent_undo_partial")
                 self._show()
-            if complete:
-                self.send({"type": "agent_undo", "task_id": task_id})
+                note = self.card.note
+            said = "undo_done" if complete else \
+                "undo_game_open" if problem in ("game_running", "launcher_open") else "undo_partial"
+            if spoken:
+                self.expect()  # the job is over, so nobody was reading: the server's line comes back now
+            if complete or spoken:
+                self.send({"type": "agent_undo", "task_id": task_id, **({"said": said} if spoken else {})})
+            if spoken:
+                try:
+                    self.ui.remind(note)  # the chat may be hidden
+                except Exception:  # noqa: BLE001
+                    pass
         threading.Thread(target=run, name="agent-undo", daemon=True).start()
 
     # -- the connection ----------------------------------------------------------------------------
@@ -886,6 +993,7 @@ class AgentSession:
                     "agent_lost_undone" if complete else "agent_lost_incomplete"
                 self.card.result["say"] = ui(self.lang, key)
                 self.card.undo_offered = not complete
+                self._result_at = self._clock()
                 self._show()
                 say = self.card.result["say"]
             self.voice.say("main", "lost", say)

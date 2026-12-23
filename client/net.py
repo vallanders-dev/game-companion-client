@@ -324,8 +324,14 @@ class Speculator:
                 if self.last and self._gen == self._s._gen:
                     # other words than the ones in flight: those are nobody's now
                     ws.send(json.dumps({"type": "speculate_cancel", "turn_id": self.turn_id}))
+                from client.config import load_combo
+
+                fields = dict(self.fields)
+                fields.pop("combo", None)
+                if self._s.supports("combo") and load_combo():
+                    fields["combo"] = True
                 ws.send(json.dumps({"type": "speculate", "turn_id": self.turn_id, "game": self.game,
-                                    "words": words[:500], **self.fields}))
+                                    "words": words[:500], **fields}))
                 self._gen = self._s._gen
         except Exception:  # noqa: BLE001 - a dead connection: the turn's own send reconnects
             self.last = ""
@@ -691,7 +697,16 @@ class ServerSession:
             if self._ws is None:
                 self.connect()
             try:
-                for frame in (after_reconnect if after_reconnect is not None and self._gen != gen else frames):
+                outgoing = after_reconnect if after_reconnect is not None and self._gen != gen else frames
+                for index, frame in enumerate(outgoing):
+                    if index == 0 and isinstance(frame, str):
+                        opening = json.loads(frame)
+                        if opening.get("type") == "turn_start" and opening.get("kind") == "ask":
+                            from client.config import load_combo
+                            opening.pop("combo", None)
+                            if self.supports("combo") and load_combo():
+                                opening["combo"] = True
+                            frame = json.dumps(opening)
                     self._ws.send(frame)
                 return
             except Exception as exc:  # noqa: BLE001 - any send failure means a dead connection
@@ -746,6 +761,7 @@ class ServerSession:
         agent: bool = False,
         music: dict | None = None,
         on_music=None,
+        on_combo=None,
         early_frame: "EarlyFrame | None" = None,
     ) -> dict:
         """One ask-turn, start to finish - blocks until `turn_result`
@@ -841,6 +857,10 @@ class ServerSession:
 
             if load_share_questions():
                 msg["share_question"] = True  # the player ticked it: kept with no id (server/anon_questions.py)
+        if self.supports("combo"):
+            from client.config import load_combo
+            if load_combo():
+                msg["combo"] = True
         if guide is not None and self.supports("build_guide"):
             msg["guide"] = guide  # the Build pane's state; the server stays stateless about it
         if game_context is not None and self.supports("game_context"):
@@ -869,11 +889,11 @@ class ServerSession:
 
         return self._pump(turn_id, cancel, on_state, on_meta, on_text, on_audio, on_usage, record_reply,
                           on_cards=on_cards, on_guide=on_guide, on_visual=on_visual, on_mods=on_mods, on_skin=on_skin,
-                          on_detail=on_detail, on_music=on_music)
+                          on_detail=on_detail, on_music=on_music, on_combo=on_combo)
 
     def _pump(self, turn_id: str, cancel, on_state, on_meta, on_text, on_audio, on_usage,
               record_reply=None, on_cards=None, on_guide=None, on_visual=None, on_mods=None, on_skin=None,
-              on_detail=None, on_music=None) -> dict:
+              on_detail=None, on_music=None, on_combo=None) -> dict:
         cancel_sent = False
         while True:
             if cancel is not None and cancel.is_set() and not cancel_sent:
@@ -898,7 +918,12 @@ class ServerSession:
 
             data = json.loads(raw)
             mtype = data.get("type")
-            if mtype == "turn_state":
+            if mtype == "combo_state" and self.supports("combo") and isinstance(data.get("on"), bool):
+                from client.config import save_combo
+                save_combo(data["on"])
+                if on_combo is not None:
+                    on_combo(data["on"])
+            elif mtype == "turn_state":
                 if on_state is not None:
                     on_state(data["state"])
                 if on_detail is not None and isinstance(data.get("detail"), str) and data["detail"]:

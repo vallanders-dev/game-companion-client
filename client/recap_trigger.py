@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import time
 
+from client.proc import OWN_GAMES
+
 RECAP_AFTER_SECONDS = 20.0
 
 
@@ -35,7 +37,7 @@ class RecapTrigger:
         """The game is in front right now (a `detect_game()` match with its
         window's process). Without a pid there is nothing to watch, so the
         call is ignored - a typed/voice switch goes through `forget()`."""
-        if not pid:
+        if not pid or pid in OWN_GAMES:  # Ombri's own check is no session (owner's trial, 2026-12-22)
             return
         if game != self.game or pid != self.pid:
             # A new process of this (or another) game: a new session, a new chance.

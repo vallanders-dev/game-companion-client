@@ -3,8 +3,11 @@ notices), in the player's language. The console's own texts live in
 client/texts.py; these belong to the Qt process only."""
 from __future__ import annotations
 
+MODE_NAME = "Combo"
+
 UI = {
     "pt": {
+        "combo_on": "ligado", "combo_off": "desligado", "combo_tip": "Liga ou desliga o {name}",
         "beta": "beta",
         "state_idle": "Pronto", "hint_idle": "Aperte {ask} e faça sua pergunta",
         "state_ouvindo": "Ouvindo…", "hint_ouvindo": "Pode falar, eu espero você terminar",
@@ -191,9 +194,18 @@ UI = {
         "pane_gallery_hint": "Diga o nome, ou “quero essa”",
         "pane_gallery_loading": "Carregando a foto…", "pane_gallery_nopic": "Sem foto dessa ainda",
         "pane_shot_loading": "Carregando a foto desta camada…",
+        "plan_tab_photo": "Foto",
+        "plan_tab_plan": "Planta",
+        "plan_size": "{l} × {w} blocos · altura: bloco {n} de {h} a partir do chão",
+        "plan_front": "▼ frente da construção",
+        "plan_outside_one": "sem número = encostado por fora",
+        "plan_outside": "sem número = até {n} blocos para fora",
+        "plan_below": "riscado = camada de baixo, não coloque nada",
+        "plan_below_cell": "{name} (camada de baixo)",
         "pane_done_caps": "CONSTRUÇÃO PRONTA",
     },
     "en": {
+        "combo_on": "on", "combo_off": "off", "combo_tip": "Turn {name} on or off",
         "beta": "beta",
         "state_idle": "Ready", "hint_idle": "Press {ask} and ask your question",
         "state_ouvindo": "Listening…", "hint_ouvindo": "Go ahead, I'll wait until you finish",
@@ -372,10 +384,19 @@ UI = {
         "pane_gallery_hint": "Say its name, or “this one”",
         "pane_gallery_loading": "Loading the picture…", "pane_gallery_nopic": "No picture of this one yet",
         "pane_shot_loading": "Loading this layer's picture…",
+        "plan_tab_photo": "Photo",
+        "plan_tab_plan": "Plan",
+        "plan_size": "{l} × {w} blocks · height: block {n} of {h} from the ground",
+        "plan_front": "▼ front of the build",
+        "plan_outside_one": "no number = right outside the edge",
+        "plan_outside": "no number = up to {n} blocks outside",
+        "plan_below": "striped = layer below, place nothing",
+        "plan_below_cell": "{name} (layer below)",
         "pane_done_caps": "BUILD COMPLETE",
     },
     # Spanish: neutral Latin American "tú" (docs/spanish.md §5).
     "es": {
+        "combo_on": "activado", "combo_off": "desactivado", "combo_tip": "Activa o desactiva {name}",
         "beta": "beta",
         "state_idle": "Listo", "hint_idle": "Presiona {ask} y haz tu pregunta",
         "state_ouvindo": "Escuchando…", "hint_ouvindo": "Habla tranquilo, espero a que termines",
@@ -555,6 +576,14 @@ UI = {
         "pane_gallery_hint": "Di su nombre, o “quiero esta”",
         "pane_gallery_loading": "Cargando la foto…", "pane_gallery_nopic": "Todavía no hay foto de esta",
         "pane_shot_loading": "Cargando la foto de esta capa…",
+        "plan_tab_photo": "Foto",
+        "plan_tab_plan": "Plano",
+        "plan_size": "{l} × {w} bloques · altura: bloque {n} de {h} desde el suelo",
+        "plan_front": "▼ frente de la construcción",
+        "plan_outside_one": "sin número = pegado por fuera",
+        "plan_outside": "sin número = hasta {n} bloques por fuera",
+        "plan_below": "rayado = capa de abajo, no pongas nada",
+        "plan_below_cell": "{name} (capa de abajo)",
         "pane_done_caps": "CONSTRUCCIÓN LISTA",
     },
 }
@@ -859,7 +888,7 @@ def ui(lang: str, key: str, **kw) -> str:
 # Kept apart and merged in, so the card's words read as one block per language.
 AGENT_UI = {
     "pt": {
-        "agent_ack_yes": "Beleza, começando.", "agent_ack_only_mods": "Só os mods, começando.", "agent_ack_no": "Beleza, não mexo em nada.", "agent_ack_cancel": "Cancelando.",
+        "agent_ack_yes": "Beleza, começando.", "agent_ack_undo": "Desfazendo…", "agent_ack_only_mods": "Só os mods, começando.", "agent_ack_no": "Beleza, não mexo em nada.", "agent_ack_cancel": "Cancelando.",
         "agent_title": "Arrumando seu Minecraft", "agent_title_lag": "Tirando o travamento",
         "agent_title_crash": "Arrumando o crash", "agent_looking": "Olhando seu jogo…",
         "agent_safe": "Seus mundos e saves não são tocados. O Desfazer volta tudo depois.",
@@ -876,7 +905,7 @@ AGENT_UI = {
         "agent_lost_incomplete": "A conexão caiu e não consegui desfazer tudo sozinho. Fecha o jogo e aperta Desfazer.",
     },
     "en": {
-        "agent_ack_yes": "Okay, starting.", "agent_ack_only_mods": "Only the mods, starting.", "agent_ack_no": "Okay, I won't touch anything.", "agent_ack_cancel": "Cancelling.",
+        "agent_ack_yes": "Okay, starting.", "agent_ack_undo": "Undoing…", "agent_ack_only_mods": "Only the mods, starting.", "agent_ack_no": "Okay, I won't touch anything.", "agent_ack_cancel": "Cancelling.",
         "agent_title": "Fixing your Minecraft", "agent_title_lag": "Stopping the lag",
         "agent_title_crash": "Fixing the crash", "agent_looking": "Looking at your game…",
         "agent_safe": "Your worlds and saves aren't touched. Undo puts it all back later.",
@@ -893,7 +922,7 @@ AGENT_UI = {
         "agent_lost_incomplete": "The connection dropped and I couldn't undo everything on my own. Close the game and press Undo.",
     },
     "es": {
-        "agent_ack_yes": "Vale, empiezo.", "agent_ack_only_mods": "Solo los mods, empiezo.", "agent_ack_no": "Vale, no toco nada.", "agent_ack_cancel": "Cancelando.",
+        "agent_ack_yes": "Vale, empiezo.", "agent_ack_undo": "Deshaciendo…", "agent_ack_only_mods": "Solo los mods, empiezo.", "agent_ack_no": "Vale, no toco nada.", "agent_ack_cancel": "Cancelando.",
         "agent_title": "Arreglando tu Minecraft", "agent_title_lag": "Quitando el lag",
         "agent_title_crash": "Arreglando el crash", "agent_looking": "Mirando tu juego…",
         "agent_safe": "Tus mundos y partidas no se tocan. Deshacer lo devuelve todo después.",

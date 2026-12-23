@@ -43,6 +43,23 @@ _MOTION = {
 }
 
 
+def draw_combo_mark(painter: QPainter, center: QPointF, radius: float) -> None:
+    """A still violet diamond, independent of the current state colour."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor("#F8F5FF"), 1.0))
+    painter.setBrush(QColor("#9356E8"))
+    x, y = center.x() + radius * 0.62, center.y() - radius * 0.62
+    r = max(3.5, radius * 0.12)
+    path = QPainterPath(QPointF(x, y - r))
+    path.lineTo(x + r, y)
+    path.lineTo(x, y + r)
+    path.lineTo(x - r, y)
+    path.closeSubpath()
+    painter.drawPath(path)
+    painter.restore()
+
+
 def state_color(state: str) -> QColor:
     return QColor(STATE_COLORS.get(state, STATE_COLORS["idle"]))
 

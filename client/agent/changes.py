@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import urllib.parse
 from pathlib import Path
@@ -90,6 +91,75 @@ def install(j: Journal, plan: dict, *, fetch=None) -> dict:
     return {"ok": True, "tool": "install", "written": written, "moved_aside": moved, "already": already}
 
 
+_IRIS = "config/iris.properties"
+
+
+def _iris_config(data: bytes, name: str) -> bytes:
+    # Iris uses Java Properties. Preserve unrelated lines and reject continued values.
+    if len(data) > 1024 * 1024 or any(line.endswith(b"\\") for line in data.splitlines()):
+        raise ValueError("unsupported Iris properties")
+    lines = [line for line in data.splitlines(keepends=True)
+             if not re.match(rb"^\s*(shaderPack|enableShaders)(?:[=:\s]|$)", line)]
+    prefix = b"".join(lines)
+    return prefix + (b"\n" if prefix and not prefix.endswith(b"\n") else b"") + (
+        f"shaderPack={name}\nenableShaders=true\n").encode("ascii")
+
+
+def shader_on(root: Path, name: str, log: str) -> bool:
+    """Require Iris's selection in this launch as well as its saved settings."""
+    try:
+        data = (root / _IRIS).read_bytes()
+        selections = [line.split("Using shaderpack: ", 1)[1].strip() for line in log.splitlines()
+                      if "Using shaderpack: " in line]
+        return bool(selections and selections[-1] == name and (root / "shaderpacks" / name).is_file()
+                    and re.search(rb"(?m)^shaderPack=" + re.escape(name.encode("ascii")) + rb"\r?$", data)
+                    and re.search(rb"(?m)^enableShaders=true\r?$", data))
+    except (OSError, UnicodeError):
+        return False
+
+
+@_rolls_back
+def install_bundle(j: Journal, bundle: dict, *, fetch=None) -> dict:
+    j.guard()
+    root = j.roots["game"].resolve()
+    files = mod_install.check_plan(bundle)
+    shader = bundle.get("shader")
+    if not files or bundle.get("update") or bundle.get("needs_loader"):
+        raise ValueError("unexpected file list")
+    for f in files:
+        folder, ext = ("shaderpacks", ".zip") if f["filename"] == shader else ("mods", ".jar")
+        path = root / folder / f["filename"]
+        if f["folder"] != folder or not f["filename"].endswith(ext) or path.resolve() != path:
+            raise ValueError("unexpected target")
+    if shader:
+        path = root / _IRIS
+        if path.resolve() != path or shader not in [f["filename"] for f in files]:
+            raise ValueError("unexpected Iris selection")
+        data = _iris_config(path.read_bytes() if path.exists() else b"", shader)
+    result = install(j, {"files": files}, fetch=fetch)
+    for f in files:
+        path = root / f["folder"] / f["filename"]
+        if hashlib.sha512(path.read_bytes()).hexdigest() != f["sha512"]:
+            raise ValueError("installed hash differs")
+    # A project slug need not equal its jar ID. Compare only after verifying the installed bytes.
+    mods = root / "mods"
+    targets = {f["filename"] for f in files if f["folder"] == "mods"}
+    ids = {mid for name in targets if isinstance(mid := pc_read.jar_info(mods / name).get("id"), str) and mid}
+    if ids:
+        for old in mods.glob("*.jar"):
+            if old.name in targets or not old.is_file() or old.resolve() != old:
+                continue
+            mid = pc_read.jar_info(old).get("id")
+            if isinstance(mid, str) and mid in ids:
+                j.move_aside("game", f"mods/{old.name}")
+                result["moved_aside"].append(old.name)
+    if shader:
+        j.write_file("game", _IRIS, data)
+        if (root / _IRIS).read_bytes() != data:
+            raise ValueError("Iris settings differ")
+    return {**result, "checked": [f["sha512"] for f in files], "configured": bool(shader)}
+
+
 def _drop(parts: list[Path]) -> None:
     for part in parts:
         try:
@@ -120,8 +190,11 @@ def _place_all(j, root, files, parts, replaces, written, moved, already) -> None
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+INSTALL_LOADERS = ("fabric", "forge", "neoforge")  # Combo installs for these (Forge since 2026-12-20)
+
+
 @_rolls_back
-def resolve_slug(j: Journal, slug: str, game_version: str, *, api=None) -> dict:
+def resolve_slug(j: Journal, slug: str, game_version: str, *, api=None, loader: str = "fabric") -> dict:
     """The one Modrinth file a contract step `install {slug}` means: the newest release (else the
     newest version) of that project for this game version and Fabric, its primary file; plus the
     older copies of the same mod in mods/ (by the jar's own id) to move aside. The server already
@@ -130,8 +203,10 @@ def resolve_slug(j: Journal, slug: str, game_version: str, *, api=None) -> dict:
     j.guard()
     if not _SLUG_RE.match(slug or "") or not re.match(r"^[0-9][0-9A-Za-z._-]{0,31}$", game_version or ""):
         raise Refused("plan", "slug or game version")
+    if loader not in INSTALL_LOADERS:
+        raise Refused("loader")
     api = api or mod_install.http_json
-    q = urllib.parse.urlencode({"loaders": json.dumps(["fabric"]), "game_versions": json.dumps([game_version])})
+    q = urllib.parse.urlencode({"loaders": json.dumps([loader]), "game_versions": json.dumps([game_version])})
     try:
         versions = api(f"{mod_install.API}/project/{slug}/version?{q}")
     except Exception as err:  # noqa: BLE001 - offline / Modrinth down: back to before the task
@@ -141,6 +216,9 @@ def resolve_slug(j: Journal, slug: str, game_version: str, *, api=None) -> dict:
     versions = [v for v in versions if isinstance(v, dict)]
     if not versions:
         raise ValueError("Modrinth reply")  # -> TaskFailed, rolled back
+    versions = [v for v in versions if loader in (v.get("loaders") or [])]  # Modrinth's filter, checked again
+    if not versions:
+        raise Refused("no_version", f"{slug} for {game_version} {loader}")
     chosen = next((v for v in versions if v.get("version_type") == "release"), versions[0])
     files = chosen.get("files") or []
     f = next((x for x in files if x.get("primary")), files[0] if files else None)
@@ -201,6 +279,38 @@ def check_option(key: str, value) -> str:
     return str(n)
 
 
+# What a ready-made graphics preset ("fancy") writes over at every start (Minecraft 26.3, asked of the game 2026-12-22)
+PRESET_KEYS = frozenset({
+    "renderDistance", "simulationDistance", "biomeBlendRadius", "entityShadows", "entityDistanceScaling", "mipmapLevels",
+    "particles", "renderClouds", "cloudRange", "weatherRadius", "prioritizeChunkUpdates", "maxAnisotropyBit",
+    "textureFiltering", "improvedTransparency", "ao", "cutoutLeaves", "menuBackgroundBlurriness"})
+
+
+def _option_line(lines: list[bytes], key: str) -> tuple[int, bytes] | None:
+    """(where, what comes before the value) of the one options.txt line for `key`; None = not there. Two lines for one
+    key: which one the game obeys is a guess, so nothing is written."""
+    prefix, bom = key.encode("utf-8") + b":", b"\xef\xbb\xbf"
+    hits = [(i, bom + prefix if i == 0 and ln.startswith(bom) else prefix) for i, ln in enumerate(lines)
+            if (ln[len(bom):] if i == 0 and ln.startswith(bom) else ln).startswith(prefix)]
+    if len(hits) > 1:
+        raise Refused("option_repeated", key[:60])
+    return hits[0] if hits else None
+
+
+def _own_preset(lines: list[bytes], changed) -> bool:
+    """A setting the preset owns was changed: the preset goes to "custom", as the game's own menu does, or the game puts
+    the old value back when it starts. `changed`: only the keys whose value is new. True when the line changed."""
+    if not PRESET_KEYS.intersection(changed):
+        return False
+    hit = _option_line(lines, "graphicsPreset")
+    if hit is None:
+        return False
+    i, prefix = hit
+    new = prefix + b'"custom"' + (b"\r" if lines[i].endswith(b"\r") else b"")
+    was, lines[i] = lines[i], new
+    return was != new
+
+
 @_rolls_back
 def set_option(j: Journal, key: str, value) -> dict:
     """One options.txt line rewritten; every other byte (order, line endings) kept."""
@@ -211,17 +321,17 @@ def set_option(j: Journal, key: str, value) -> dict:
         raise Refused("no_options", "the game never ran in this folder")
     data = path.read_bytes()
     lines = data.split(b"\n")
-    prefix = key.encode("ascii") + b":"
-    hits = [i for i, ln in enumerate(lines) if ln.startswith(prefix)]
-    if not hits:
+    hit = _option_line(lines, key)
+    if hit is None:
         raise Refused("option_absent", key)  # this version doesn't have it: never add an unknown key
-    i = hits[0]
+    i, prefix = hit
     old_line = lines[i]
     cr = b"\r" if old_line.endswith(b"\r") else b""
     old = old_line[len(prefix):].rstrip(b"\r").decode("utf-8", errors="replace")
     lines[i] = prefix + new.encode("ascii") + cr
     if old == new:
         return {"ok": True, "tool": "set_option", "key": key, "from": old, "to": new, "unchanged": True}
+    _own_preset(lines, {key})
     j.write_file("game", "options.txt", b"\n".join(lines))
     return {"ok": True, "tool": "set_option", "key": key, "from": old, "to": new}
 
@@ -310,6 +420,398 @@ def repair_version(j: Journal) -> dict:
         raise Refused("repair_version", "not as expected")
     j.write_file("launcher", f"versions/{vid}/{vid}.json", json.dumps(doc, indent=2, ensure_ascii=False).encode("utf-8"))
     return {"ok": True, "tool": "repair_version"}
+
+
+# --------------------------------------------------------------------------- edit_settings
+
+SETTINGS_EXT = {".json", ".json5", ".toml", ".properties", ".txt", ".cfg"}
+NEVER_EXT = {".jar", ".exe", ".dll", ".bat", ".ps1", ".cmd", ".vbs", ".js", ".msi", ".com", ".scr", ".sh", ".py"}
+_KV_LINE = re.compile(rb"^(?P<pre>\s*(?P<key>[^\s:=#;][^:=]*?)\s*(?P<sep>[:=])\s*)(?P<val>.*?)(?P<cr>\r?)$")
+
+
+def _settings_path(j: Journal, rel: str) -> tuple[Path, str]:
+    rel = str(rel or "").replace("\\", "/").strip("/")
+    p = Path(rel)
+    if not rel or p.is_absolute() or p.drive or ".." in p.parts:
+        raise Refused("settings_path", rel[:60])
+    ext = p.suffix.lower()
+    if ext in NEVER_EXT or ext not in SETTINGS_EXT:
+        raise Refused("settings_kind", ext or rel[:60])
+    low = rel.lower()
+    if not (low == "options.txt" or low.startswith("config/")):
+        raise Refused("settings_folder", rel[:60])  # options.txt and config/ only: never saves/, never the launcher's
+    if p.name in pc_read.ACCOUNT_FILES or any(w in p.name.lower() for w in ("token", "account", "auth", "password")):
+        raise Refused("private", p.name)
+    path = j.roots["game"] / rel
+    real = path.resolve()
+    if j.roots["game"].resolve() not in real.parents:
+        raise Refused("settings_path", rel[:60])
+    if not real.is_file():
+        raise Refused("missing", p.name)  # only a file that already exists: a mod's own, made by the mod
+    return real, ext
+
+
+def _scalar(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str) and "\n" not in value and len(value) <= 200:
+        return value
+    raise Refused("settings_value", str(value)[:40])
+
+
+def _edit_lines(data: bytes, changes: dict, toml: bool) -> tuple[bytes, dict]:
+    lines, done = data.split(b"\n"), {}
+    for key, value in changes.items():
+        k = str(key).strip().encode("utf-8")
+        for i, line in enumerate(lines):
+            m = _KV_LINE.match(line)
+            if not m or m.group("key").strip().strip(b'"') != k:
+                continue
+            old = m.group("val")
+            comment = b""
+            quote = old.strip()[:1] if toml and old.strip()[:1] in (b'"', b"'") else b""
+            if quote:  # "value"  # comment: the comment after the closing quote stays
+                body = old.strip()
+                end = body.find(quote, 1)
+                rest = body[end + 1:] if end > 0 else b""
+                old, comment = body[:end + 1], (b" " + rest.strip()) if rest.strip() else b""
+            elif toml and b"#" in old:
+                old, comment = old.split(b"#", 1)[0].rstrip(), b" #" + old.split(b"#", 1)[1]
+            new = _scalar(value).encode("utf-8")
+            if quote:
+                new = quote + new.replace(quote, b"") + quote
+            lines[i] = m.group("pre") + new + comment + m.group("cr")
+            done[str(key)] = {"from": old.strip().decode("utf-8", "replace")[:80], "to": new.decode("utf-8", "replace")}
+            break
+        else:
+            raise Refused("settings_key", str(key)[:60])  # never a key the file doesn't have
+    return b"\n".join(lines), done
+
+
+@_rolls_back
+def edit_settings(j: Journal, rel: str, changes: dict) -> dict:
+    """Values changed in a settings file that already exists (options.txt, config/...). The file's own format, order and
+    comments are kept; JSON and TOML must still parse after the change, or nothing is written."""
+    j.guard()
+    if not isinstance(changes, dict) or not changes or len(changes) > 20:
+        raise Refused("settings_changes", "1 to 20 keys")
+    path, ext = _settings_path(j, rel)
+    data = path.read_bytes()
+    if len(data) > 512 * 1024 or b"\x00" in data:
+        raise Refused("settings_kind", "binary or too big")
+    if ext == ".json":
+        try:
+            doc = json.loads(data.decode("utf-8-sig"))
+        except ValueError:
+            raise Refused("settings_parse", path.name) from None
+        if not isinstance(doc, dict):
+            raise Refused("settings_parse", path.name)
+        done = {}
+        for key, value in changes.items():
+            node, parts = doc, str(key).split(".")
+            for part in parts[:-1]:
+                node = node.get(part) if isinstance(node, dict) else None
+            if not isinstance(node, dict) or parts[-1] not in node or isinstance(node[parts[-1]], (dict, list)):
+                raise Refused("settings_key", str(key)[:60])
+            old = node[parts[-1]]
+            if isinstance(old, bool) and not isinstance(value, bool) or (
+                    isinstance(old, (int, float)) and not isinstance(old, bool) and not isinstance(value, (int, float))):
+                raise Refused("settings_value", f"{key} keeps its type")
+            _scalar(value)
+            node[parts[-1]] = value
+            done[str(key)] = {"from": old, "to": value}
+        text = data.decode("utf-8-sig")
+        indent = next((len(ln) - len(ln.lstrip(" ")) for ln in text.splitlines()[1:] if ln.strip()), 2) or None
+        new = json.dumps(doc, indent=indent, ensure_ascii=False).encode("utf-8")
+        if data.endswith(b"\n"):
+            new += b"\n"
+        if b"\r\n" in data:
+            new = new.replace(b"\n", b"\r\n")
+    else:
+        options = path.name.lower() == "options.txt"
+        if options:
+            keys = {str(k).strip() for k in changes}
+            for k in keys:
+                _option_line(data.split(b"\n"), k)   # two lines for one key: refused
+            preset = next((str(v).strip().strip('"') for k, v in changes.items() if str(k).strip() == "graphicsPreset"), "custom")
+            if preset != "custom" and PRESET_KEYS & keys:
+                raise Refused("preset_conflict", preset[:20])   # the game would write the preset over them
+        new, done = _edit_lines(data, changes, toml=ext == ".toml")
+        if options and new != data:
+            lines = new.split(b"\n")
+            if _own_preset(lines, {k.strip() for k, d in done.items() if d["from"] != d["to"]}):
+                new = b"\n".join(lines)
+        if ext == ".toml":
+            import tomllib  # noqa: PLC0415
+            try:
+                tomllib.loads(new.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                raise Refused("settings_parse", path.name) from None
+    if new == data:
+        return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": done, "unchanged": True}
+    j.write_file("game", path.relative_to(j.roots["game"].resolve()).as_posix(), new)
+    return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": done}
+
+
+# --------------------------------------------------------------------------- use_download
+
+DOWNLOAD_MAX = 50 * 1024 * 1024
+DOWNLOAD_DAYS = 7
+
+
+def downloads_folder() -> Path:
+    """The gamer's Downloads folder (the Windows known folder, read now; ~/Downloads elsewhere)."""
+    import sys  # noqa: PLC0415
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+        guid = (ctypes.c_byte * 16).from_buffer_copy(
+            bytes.fromhex("90e24d373f126545916439c4925e467b"))  # FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+        out = ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0:
+            try:
+                return Path(out.value)
+            finally:
+                ctypes.windll.ole32.CoTaskMemFree(out)
+        _ = wintypes
+    return Path.home() / "Downloads"
+
+
+def _mc_fits(pred, version: str) -> bool:
+    """fabric.mod.json's depends.minecraft (a string or a list of them) against the game's version."""
+    if pred is None or pred == "*" or not version:
+        return True
+    if isinstance(pred, list):
+        return any(_mc_fits(p, version) for p in pred)
+
+    def parts(v):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-+]", v.strip()) if x != ""][:3]
+
+    have = parts(version)
+    for cond in str(pred).split():
+        m = re.match(r"^(>=|<=|>|<|=|~|\^)?(.+)$", cond.strip())
+        if not m:
+            return False
+        op, want = m.group(1) or "=", m.group(2)
+        if want.endswith((".x", ".*")):
+            if have[:len(parts(want[:-2]))] != parts(want[:-2]):
+                return False
+            continue
+        w = parts(want)
+        h = have + [0] * (len(w) - len(have))
+        cmp = (h[:len(w)] > w) - (h[:len(w)] < w)
+        ok = {">=": cmp >= 0, "<=": cmp <= 0, ">": cmp > 0, "<": cmp < 0, "=": h[:len(w)] == w,
+              "~": h[:2] == w[:2] and cmp >= 0, "^": h[:1] == w[:1] and cmp >= 0}[op]
+        if not ok:
+            return False
+    return True
+
+
+def _maven_fits(rng, version: str) -> bool:
+    """A Forge mods.toml versionRange ("[1.21,1.22)", "[26.3,)", "26.3", "[1.20.1]") against the game's version.
+    Missing: True (the menu check decides). Unreadable: False."""
+    if rng is None or not version or str(rng).strip() in ("", "*"):
+        return True
+
+    def parts(v):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-+]", v.strip()) if x != ""][:4]
+
+    def cmp(a, b):
+        n = max(len(a), len(b))
+        a, b = a + [0] * (n - len(a)), b + [0] * (n - len(b))
+        return (a > b) - (a < b)
+
+    have = parts(version)
+    for one in re.findall(r"[\[(][^\])]*[\])]|[^,\s\[\]()]+", str(rng)):
+        if one[0] not in "[(":  # a bare version: "at least" in Maven, Forge mods mean it as the minimum
+            if cmp(have, parts(one)) >= 0:
+                return True
+            continue
+        lo, _, hi = one[1:-1].partition(",")
+        if "," not in one:  # [1.20.1]: exactly
+            if cmp(have, parts(lo)) == 0:
+                return True
+            continue
+        ok_lo = not lo.strip() or (cmp(have, parts(lo)) >= (0 if one[0] == "[" else 1))
+        ok_hi = not hi.strip() or (cmp(have, parts(hi)) <= (0 if one[-1] == "]" else -1))
+        if ok_lo and ok_hi:
+            return True
+    return False
+
+
+WORLD_COPY_DIR = "mundos"            # <game>/.ombri-antigos/mundos/<world>-<date>/
+WORLD_COPY_MAX = 1536 * 1024 * 1024  # what one task copies at most (1.5 GB): a few seconds on an SSD
+WORLD_COPY_COUNT = 3                 # the most recently played worlds
+WORLD_COPIES_MAX = 8 * 1024 ** 3     # all of Ombri's copies together: past this, no new copy (none is ever deleted)
+WORLD_FREE_SPARE = 2 * 1024 ** 3     # the disk keeps at least this much free after a copy
+
+
+def _tree_size(folder: Path, stop: int | None = None) -> int:
+    total = 0
+    for d, _dirs, files in os.walk(folder):
+        for n in files:
+            try:
+                total += (Path(d) / n).stat().st_size
+            except OSError:
+                pass
+            if stop is not None and total > stop:
+                return total
+    return total
+
+
+def copy_worlds(j: Journal, *, today: str | None = None, disk_free=None) -> dict:
+    """Before the gamer first plays with a new mod (Combo, plan "every mod can be undone, the world is copied"): the
+    most recently played worlds copied into <game>/.ombri-antigos/mundos/<world>-<date>/, when their size allows.
+    Worlds are only read. A copy is never deleted and is not a journal change (Desfazer takes the mods back and leaves
+    the copy). Once a day per world. {"ok", "copied": n, "too_big": n, "already": n, "no_room": bool}"""
+    import shutil  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    j.guard()  # the game closed: a world being written is never copied half-way
+    root = j.roots["game"]
+    saves = root / "saves"
+    out = {"ok": True, "tool": "copy_worlds", "copied": 0, "too_big": 0, "already": 0, "no_room": False}
+    if not saves.is_dir():
+        return out
+    dest_root = root / OLD_DIR / WORLD_COPY_DIR
+    assert root.resolve() in dest_root.resolve().parents, dest_root
+    worlds = []
+    for w in saves.iterdir():
+        level = w / "level.dat"
+        if w.is_dir() and not w.is_symlink() and level.is_file():
+            worlds.append((level.stat().st_mtime, w))
+    worlds = [w for _t, w in sorted(worlds, reverse=True)[:WORLD_COPY_COUNT]]
+    day = today or time.strftime("%Y-%m-%d")
+    used = _tree_size(dest_root) if dest_root.is_dir() else 0
+    budget = WORLD_COPY_MAX
+    free = (disk_free or (lambda p: shutil.disk_usage(p).free))(root)
+    for w in worlds:
+        dest = dest_root / f"{w.name}-{day}"
+        if dest.exists():
+            out["already"] += 1
+            continue
+        size = _tree_size(w, stop=budget)
+        if size > budget:
+            out["too_big"] += 1
+            continue
+        if used + size > WORLD_COPIES_MAX or free - size < WORLD_FREE_SPARE:
+            out["no_room"] = True
+            break
+        part = dest_root / f".{w.name}-{day}.ombri-part"
+        if part.exists():
+            assert dest_root.resolve() in part.resolve().parents, part
+            shutil.rmtree(part)  # our own unfinished copy from a crash, under our own folder
+        dest_root.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copytree(w, part, ignore=shutil.ignore_patterns("session.lock"), symlinks=True)
+            os.replace(part, dest)
+        except OSError:
+            if part.exists():
+                shutil.rmtree(part, ignore_errors=True)  # our own partial copy; the world was only read
+            out["ok"] = False
+            break
+        out["copied"] += 1
+        budget -= size
+        used += size
+        free -= size
+    return out
+
+
+def scan_file(path: Path, *, run=None) -> str:
+    """Windows' own antivirus on one file: "clean", "threat" or "no_antivirus". `run`: a harness's stand-in."""
+    import os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    exe = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Windows Defender" / "MpCmdRun.exe"
+    if run is None:
+        if not exe.is_file():
+            return "no_antivirus"
+
+        def run(args):
+            return subprocess.run(args, capture_output=True, timeout=180,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
+    try:
+        code = run([str(exe), "-Scan", "-ScanType", "3", "-File", str(path), "-DisableRemediation"])
+    except (OSError, subprocess.SubprocessError):
+        return "no_antivirus"
+    return {0: "clean", 2: "threat"}.get(code, "no_antivirus")
+
+
+@_rolls_back
+def use_download(j: Journal, file_name: str, game_version: str, loader: str = "fabric", *, cheats=(),
+                 downloads: Path | None = None, scan=None, now: float | None = None) -> dict:
+    """A mod the gamer downloaded themselves, copied (never moved) into mods/ after it proves to be a mod for this game,
+    is not a cheat client, and Windows' antivirus finds nothing."""
+    import shutil  # noqa: PLC0415
+    import time  # noqa: PLC0415
+    import zipfile  # noqa: PLC0415
+    j.guard()
+    name = str(file_name or "")
+    if Path(name).name != name or not name.lower().endswith(".jar") or not _FILENAME_RE.match(name):
+        raise Refused("download_name", name[:60])
+    folder = Path(downloads) if downloads is not None else downloads_folder()
+    src = folder / name
+    if not src.is_file() or src.resolve().parent != folder.resolve():
+        raise Refused("download_missing", name)
+    st = src.stat()
+    if st.st_size > DOWNLOAD_MAX:
+        raise Refused("download_big", name)
+    if (now or time.time()) - st.st_mtime > DOWNLOAD_DAYS * 86400:
+        raise Refused("download_old", name)
+    info = pc_read.jar_info(src)
+    if info.get("loader") is None:
+        raise Refused("not_a_mod", name)
+    if info.get("loader") != loader:
+        return {"ok": False, "tool": "use_download", "refused": "not_for_this_game", "made_for": info.get("loader")}
+    if loader in ("forge", "neoforge"):
+        meta, mc = {"name": info.get("id")}, info.get("minecraft")
+        fits = _maven_fits(mc, game_version)
+    else:
+        try:
+            with zipfile.ZipFile(src) as z:
+                meta = json.loads(z.read("fabric.mod.json").decode("utf-8", "replace"), strict=False)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+            raise Refused("not_a_mod", name) from None
+        mc = (meta.get("depends") or {}).get("minecraft")
+        fits = _mc_fits(mc, game_version)
+    if not fits:
+        return {"ok": False, "tool": "use_download", "refused": "not_for_this_game", "made_for": mc}
+    blocked = {str(c).lower() for c in cheats or ()}
+    words = {str(info.get("id") or "").lower(), str(meta.get("name") or "").lower()}
+    if words & blocked or any(b and b in w for b in blocked for w in words):
+        raise Refused("cheat", name)
+    verdict = scan_file(src, run=scan)
+    if verdict != "clean":
+        raise Refused("antivirus_" + verdict, name)  # a threat or no antivirus: nothing installed, the file stays
+    mods = j.roots["game"] / "mods"
+    mods.mkdir(exist_ok=True)
+    if (mods / name).exists():
+        j.move_aside("game", f"mods/{name}")
+    part = mods / f".{name}.ombri-part"
+    shutil.copyfile(src, part)
+    try:
+        j.place("game", part, f"mods/{name}")
+    finally:
+        if part.exists():
+            part.unlink()
+    return {"ok": True, "tool": "use_download", "installed": name, "mod": info.get("id"), "scanned": True}
+
+
+# --------------------------------------------------------------------------- put_back
+
+@_rolls_back
+def put_back(j: Journal, name: str) -> dict:
+    """A file set aside earlier (in a .ombri-antigos folder) brought back where it was."""
+    j.guard()
+    name = str(name or "")
+    if Path(name).name != name or not _FILENAME_RE.match(name):
+        raise Refused("put_back", name[:60])
+    for folder in FOLDERS:
+        aside = j.roots["game"] / folder / OLD_DIR / name
+        if aside.is_file():
+            j.move("game", f"{folder}/{OLD_DIR}/{name}", f"{folder}/{name}")
+            return {"ok": True, "tool": "put_back", "back": name, "folder": folder}
+    raise Refused("missing", name)
 
 
 CHANGE_TOOLS = {"install": install, "set_aside": set_aside, "set_option": set_option,
