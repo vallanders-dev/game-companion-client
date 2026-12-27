@@ -127,8 +127,9 @@ def _from_profiles(launcher_dir: Path) -> list[LastPlayed]:
                 continue
             vid = pc_read.resolve_version_id(launcher_dir, p)
             folder = p["game_dir"] if isinstance(p["game_dir"], str) and p["game_dir"].strip() else str(launcher_dir)
-            out.append(LastPlayed("ok", game_context.java_version_from_id(vid), game_context.loader_from_id(vid),
-                                  folder, "official", at))
+            # the version's own file too: "neoforge-21.1.268" and a renamed profile name no game version
+            loader, version = pc_read.version_facts(launcher_dir, vid)
+            out.append(LastPlayed("ok", version, loader, folder, "official", at))
     except Exception:  # noqa: BLE001 - a launcher file in a shape we don't know: no record from it
         return []
     newest = max((p.at for p in out), default=0.0)

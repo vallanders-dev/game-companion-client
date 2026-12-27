@@ -17,47 +17,24 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
+from client.gui.plain import PlainLabel
 from client.gui import motion
 from client.gui.build_pane import (ASSETS, LayerGrid, GuideKeeper, _alpha, _BuildRow, _ElideLabel, block_colors,
                                    fit_icon)
 from client.gui.fonts import HEADING_FAMILY
+from client.gui.progress import DotBar
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label
+from client.gui import themes, tokens
+from client.gui.widgets import ALERT, TEXT, TEXT_2, TEXT_3, _label
+from client.gui.working import WorkingLine
 
-FILL = "#16181E"        # the chat's panel colour (chat_view.PANEL)
-TRACK = "#2B2F38"
+FILL = tokens.PANEL      # the chat's panel colour
 SHOT_H = 150            # the step's picture, cropped to the card's width
 MAX_ROWS = 3            # materials shown; the rest are said by voice ("quanto falta de vidro?")
 ROW_H = 26
 ICON = 18
-
-
-class _Progress(QWidget):
-    """One segment per layer, the done ones coral."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedHeight(4)
-        self.layer, self.total = 0, 0
-
-    def set_value(self, layer: int, total: int) -> None:
-        self.layer, self.total = layer, total
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        if self.total <= 0:
-            return
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        gap = 4.0 if self.total <= 20 else 2.0
-        w = (self.width() - gap * (self.total - 1)) / self.total
-        for i in range(self.total):
-            p.setBrush(QBrush(QColor(ACCENT if i < self.layer else TRACK)))
-            p.drawRoundedRect(QRectF(i * (w + gap), 0, w, 4), 2, 2)
-        p.end()
 
 
 class _CoverShot(QWidget):
@@ -110,13 +87,14 @@ class _Row(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        self.icon = QLabel()
+        self.icon = PlainLabel()
         self.icon.setFixedSize(ICON, ICON)
         self.icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.icon)
         self.name = _ElideLabel(13, 400)
         row.addWidget(self.name, 1)
-        self.here = _label(size=13, weight=700, color=ACCENT)
+        self.here = _label()
+        themes.styled(self.here, lambda: f"font-size: 13px; font-weight: 700; color: {tokens.ACCENT};")
         row.addWidget(self.here)
         self.left = _label(size=12, color=TEXT_3)
         self.left.setMinimumWidth(96)
@@ -144,11 +122,14 @@ def _button(text: str, primary: bool = False, square: bool = False) -> QPushButt
     b.setFixedHeight(38)
     if square:
         b.setFixedWidth(42)
-    fg, bg, hover = ("#111318", ACCENT, "#FF8466") if primary else (TEXT if not square else TEXT_2, "#262A33", "#30343E")
-    b.setStyleSheet(f"QPushButton {{ font-size: 13px; font-weight: 700; color: {fg}; background: {bg};"
-                    f" border: none; border-radius: 10px; padding: 0 12px; }}"
-                    f" QPushButton:hover {{ background: {hover}; }}"
-                    f" QPushButton:disabled {{ color: {TEXT_3}; background: #1E2128; }}")
+    def css() -> str:   # the main button takes the theme's colour (client/gui/themes.py)
+        fg, bg, hover = ((tokens.ACCENT_INK, tokens.ACCENT, QColor(tokens.ACCENT).lighter(112).name()) if primary
+                         else (TEXT if not square else TEXT_2, "#262A33", "#30343E"))
+        return (f"QPushButton {{ font-size: 13px; font-weight: 700; color: {fg}; background: {bg};"
+                f" border: none; border-radius: 10px; padding: 0 12px; }}"
+                f" QPushButton:hover {{ background: {hover}; }}"
+                f" QPushButton:disabled {{ color: {TEXT_3}; background: #1E2128; }}")
+    themes.styled(b, css) if primary else b.setStyleSheet(css())
     return b
 
 
@@ -181,15 +162,16 @@ class BuildCard(QFrame):
         names.addWidget(self.caps)
         names.addWidget(self.title)
         top.addLayout(names, 1)
-        self.number = QLabel()
+        self.number = PlainLabel()
         self.number.setTextFormat(Qt.TextFormat.RichText)
+        themes.styled(self.number, lambda: f"color: {tokens.ACCENT};")   # the layer's number: the theme's colour, now
         top.addWidget(self.number, 0, Qt.AlignmentFlag.AlignBottom)
         self.close_btn = _button("×", square=True)
         self.close_btn.clicked.connect(lambda: self.keeper and self.keeper.close_guide(False))
         top.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignTop)
         col.addLayout(top)
 
-        self.progress = _Progress()
+        self.progress = DotBar("small")   # the one progress bar, cut in a piece per layer (progress.py)
         col.addWidget(self.progress)
         self.shot = _CoverShot()
         col.addWidget(self.shot)
@@ -213,6 +195,10 @@ class BuildCard(QFrame):
         self.status = _label(size=12, color=TEXT_2)
         self.status.setWordWrap(True)
         col.addWidget(self.status)
+        # a build on its way: the app's one working look, in the status line's place
+        self.working = WorkingLine(size=12, color=TEXT_2)
+        self.working.hide()
+        col.addWidget(self.working, 0, Qt.AlignmentFlag.AlignLeft)  # as wide as its words: the light stays on them
 
         nav = QHBoxLayout()
         nav.setSpacing(8)
@@ -246,6 +232,7 @@ class BuildCard(QFrame):
     def render(self) -> None:
         k = self.keeper
         if k is None or not k.active:
+            self._set_status("")
             if not self.isHidden():
                 self.hide()
                 self.shown.emit(False)
@@ -272,6 +259,13 @@ class BuildCard(QFrame):
         width = self.width() if self.width() > 100 else 444
         self.setFixedHeight(lay.totalHeightForWidth(width) if lay.hasHeightForWidth() else lay.sizeHint().height())
 
+    def _set_status(self, text: str, waiting: bool = False) -> None:
+        """The line under the list. While waiting the working line shows it; `status` keeps the words."""
+        self.status.setText(text)
+        self.status.setVisible(bool(text) and not waiting)
+        self.working.setVisible(waiting)
+        self.working.set_text(text if waiting else "", waiting)
+
     def _render_build(self, k: GuideKeeper) -> None:
         L = self.lang
         if self._build_for is not k.build:
@@ -284,11 +278,12 @@ class BuildCard(QFrame):
                 cell = max(4, (SHOT_H - 16) // max(1, g._rows))  # a deep build (19 rows) gets cells under 8 px here
                 g.set_build(k.build or {}, 16 + g._cols * cell, L, min_cell=cell)
         self.title.set_full(k.name)
-        self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:26px; font-weight:700;"
-                            f" color:{ACCENT}'>{k.layer}</span>"
+        self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:26px; font-weight:700;'>"
+                            f"{k.layer}</span>"
                             f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:15px; color:{TEXT_2}'>"
                             f" / {k.total}</span>")
-        self.progress.set_value(k.layer, k.total)
+        self.progress.set_steps(k.layer, k.total)
+        self.progress.setAccessibleName(f"{k.layer} / {k.total}")
         shot = k.shot()
         has_shot = shot is not None and not shot.isNull()
         self.shot.set_image(shot if has_shot else None)
@@ -314,8 +309,7 @@ class BuildCard(QFrame):
         self.back_btn.setEnabled(k.layer > 1)
         self.next_btn.setText(ui(L, "guide_finish" if k.layer >= k.total else "guide_next") + "  ›")
         self.close_btn.setToolTip(ui(L, "guide_close"))
-        self.status.setText(k.error)
-        self.status.setVisible(bool(k.error))
+        self._set_status(k.error)
 
     def _render_list(self, k: GuideKeeper) -> None:
         L = self.lang
@@ -336,6 +330,7 @@ class BuildCard(QFrame):
             row = _BuildRow(b, L)
             row.clicked.connect(lambda _=False, gid=row.guide_id: k.request_open(gid))
             self.list_col.addWidget(row)
+            row.show()  # counted in the card's height now: a click redraws the list, and the card shrank over it
         if k.error:
             text = ui(L, "guide_list_error", error=k.error)
         elif k.loading:
@@ -344,8 +339,7 @@ class BuildCard(QFrame):
             text = ui(L, "guide_list_empty", game=k.game) if k.game else ui(L, "guide_list_empty_nogame")
         else:
             text = ""
-        self.status.setText(text)
-        self.status.setVisible(bool(text))
+        self._set_status(text, waiting=bool(k.loading and not k.error))
         self.close_btn.setToolTip(ui(L, "guide_close"))
 
     def refresh(self) -> None:
@@ -357,14 +351,14 @@ class BuildCard(QFrame):
         def step(v: float) -> None:
             self._flash = v
             self.update()
-        motion.tween(self, 1.0, 0.0, motion.LAYOUT * 2, step)
+        motion.tween(self, 1.0, 0.0, motion.FLASH, step)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setBrush(QBrush(QColor(FILL)))
-        rim = QColor(ACCENT)
+        rim = QColor(tokens.ACCENT)
         rim.setAlphaF(0.30 + 0.55 * self._flash)
         p.setPen(QPen(rim, 1.0 + self._flash))
         p.drawRoundedRect(rect, 14, 14)

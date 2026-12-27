@@ -100,12 +100,12 @@ import sys
 
 from enum import Enum
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QTimer, Qt, Signal
+from PySide6.QtCore import QPoint, QPropertyAnimation, QRect, QRectF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
 from client.gui.global_keys import AsyncKeyPoller
-from client.gui import indicator
+from client.gui import indicator, motion
 from client.gui.orb import breathing_scale, draw_combo_mark, draw_sphere, state_color
 from client.gui.theme import DARK_THEME, Theme
 
@@ -200,7 +200,7 @@ OPACITY_REPOUSO = 0.55
 OPACITY_AUSENTE = 0.22
 REPOUSO_DELAY_MS = 8_000        # ativo -> repouso
 AUSENTE_DELAY_MS = 90_000       # repouso -> ausente (measured from the same contract event, not from repouso's start)
-OPACITY_ANIMATION_MS = 500
+OPACITY_ANIMATION_MS = motion.OVERLAY_FADE
 
 _RGBA_RE = re.compile(r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)")
 
@@ -562,7 +562,7 @@ class OverlayWindow(QWidget):
     def _animate_opacity(self, target: float) -> None:
         self._opacity_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._opacity_anim.setDuration(OPACITY_ANIMATION_MS)
-        self._opacity_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._opacity_anim.setEasingCurve(motion.SLOW_FADE)
         self._opacity_anim.setStartValue(self.windowOpacity())
         self._opacity_anim.setEndValue(target)
         self._opacity_anim.start()
@@ -601,7 +601,7 @@ class OverlayWindow(QWidget):
         if indicator.custom():
             # Calm poses (nothing extra moves in game); speaking bounces on a canned beat,
             # as the sphere's pulse did - the overlay gets no voice level.
-            beat = 0.5 + 0.5 * math.sin(2 * math.pi * self._anim_phase / 0.55)
+            beat = 0.5 + 0.5 * math.sin(2 * math.pi * self._anim_phase / motion.LOOP_BEAT)
             ring = QColor(state_color("falando"))
             ring.setAlphaF(0.45)
             indicator.draw(painter, outer.center(), diameter, key, self._anim_phase, level=beat, calm=True,

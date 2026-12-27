@@ -19,6 +19,8 @@ import sys
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QBrush, QColor, QConicalGradient, QImage, QPainter, QPainterPath, QPen, QRadialGradient
 
+from client.gui import tokens
+
 # State key -> colour. Keys are the client/server state names.
 STATE_COLORS = {
     "idle": "#8A919E",
@@ -28,7 +30,7 @@ STATE_COLORS = {
     "falando": "#FF6B4A",
     "pausado": "#5A6170",
 }
-ACCENT = "#FF6B4A"
+ACCENT = tokens.CORAL
 DARK_CORE = "#15171D"
 
 # (seconds per cycle, scale amplitude): slow breath at rest, faster pulse

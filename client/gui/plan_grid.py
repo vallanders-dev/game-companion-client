@@ -12,10 +12,13 @@ outline ("don't place anything here"), and only this layer's blocks are in colou
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from client.gui.plain import plain_tip
 from client.gui.build_pane import ASSETS, _alpha, block_colors, layer_rows
 from client.gui.fonts import BODY_FAMILY
 from client.gui.ui_texts import ui
@@ -24,7 +27,9 @@ from client.gui.widgets import TEXT, TEXT_2, TEXT_3
 RULER_W = 22   # the left ruler's column
 RULER_H = 16   # the top ruler's row
 HEAD_H = 22    # the size line
-FOOT_H = 34    # the front line and the note under the grid
+FOOT_LINE = 15  # one line under the grid (the front, then the notes)
+FOOT_PAD = 4
+RULER_MIN = 10  # px a ruler's number needs: smaller squares show every second or third one, never one over the other
 CELL_MAX = 34
 
 
@@ -109,7 +114,13 @@ class PlanGrid(QWidget):
         if not d:
             return 0.0
         return max(6.0, min(CELL_MAX, (self.width() - RULER_W - 4) / d["cols"],
-                            (self.height() - HEAD_H - RULER_H - FOOT_H) / d["rows"]))
+                            (self.height() - HEAD_H - RULER_H - FOOT_PAD - FOOT_LINE * len(self.foot_lines())) / d["rows"]))
+
+    def _wide(self, text: str, px: int) -> int:
+        f = QFont(self.font())
+        f.setFamily(BODY_FAMILY)
+        f.setPixelSize(px)
+        return QFontMetrics(f).horizontalAdvance(text)
 
     def _origin(self) -> QPointF:
         cell = self._cell()
@@ -121,8 +132,12 @@ class PlanGrid(QWidget):
         return ui(self.lang, key, **kw)
 
     def head_line(self) -> str:
+        """The size line, in fewer words when the window is narrow (it was cut mid-word, 2026-12-27)."""
         d = self.data
-        return self._text("plan_size", l=d["length"], w=d["width"], n=d["layer"], h=d["height"]) if d else ""
+        if not d:
+            return ""
+        said = [self._text(key, l=d["length"], w=d["width"], n=d["layer"], h=d["height"]) for key in ("plan_size", "plan_size_short")]
+        return said[0] if self._wide(said[0], 13) <= self.width() else said[1]
 
     def foot_lines(self) -> list[str]:
         d = self.data
@@ -137,7 +152,8 @@ class PlanGrid(QWidget):
         if any(kind == "below" for _, _, kind, _ in d["cells"]):
             notes.append(self._text("plan_below"))
         if notes:
-            lines.append(" · ".join(notes))
+            one = " · ".join(notes)
+            lines += [one] if self._wide(one, 11) <= self.width() else notes
         return lines
 
     def cell_name(self, pos) -> str:
@@ -156,7 +172,7 @@ class PlanGrid(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         name = self.cell_name(event.position())
         if name:
-            QToolTip.showText(event.globalPosition().toPoint(), name, self)
+            QToolTip.showText(event.globalPosition().toPoint(), plain_tip(name), self)
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
@@ -184,14 +200,15 @@ class PlanGrid(QWidget):
                    self.head_line())
         # rulers: the box's numbers bright, every one shown (the player counts along them)
         f.setPixelSize(max(8, min(11, int(cell * 0.42))))
+        step = max(1, math.ceil(RULER_MIN / cell))
         for i, label in enumerate(d["col_labels"]):
-            if label:
+            if label and (int(label) - 1) % step == 0:
                 f.setBold(True)
                 p.setFont(f)
                 p.setPen(QColor(TEXT))
                 p.drawText(QRectF(o.x() + i * cell, HEAD_H, cell, RULER_H), Qt.AlignmentFlag.AlignCenter, label)
         for i, label in enumerate(d["row_labels"]):
-            if label:
+            if label and (int(label) - 1) % step == 0:
                 f.setBold(True)
                 p.setFont(f)
                 p.setPen(QColor(TEXT))
@@ -225,9 +242,9 @@ class PlanGrid(QWidget):
                 p.drawRoundedRect(rect, radius, radius)
         f.setPixelSize(11)
         p.setFont(f)
-        y = o.y() + d["rows"] * cell + 4
+        y = o.y() + d["rows"] * cell + FOOT_PAD
         for i, line in enumerate(self.foot_lines()):
             p.setPen(QColor(TEXT_2 if i == 0 else TEXT_3))
-            p.drawText(QRectF(0, y + i * 15, self.width(), 15), Qt.AlignmentFlag.AlignHCenter, line)
+            p.drawText(QRectF(0, y + i * FOOT_LINE, self.width(), FOOT_LINE), Qt.AlignmentFlag.AlignHCenter, line)
         p.end()
 

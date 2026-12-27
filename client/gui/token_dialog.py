@@ -43,10 +43,12 @@ from client import capture, voices
 from client.config import (
     USER_SETTINGS_PATH, load_client_settings, load_duck_settings, load_follow_up_seconds, load_saved_token, load_voice_commands, load_show_in_recordings,
 )
+from client.gui.plain import PlainLabel
 from client.gui.fonts import body_font, ensure_fonts_loaded, heading_font
 from client.gui.settings_save import clean_token, submit  # noqa: F401 - clean_token re-exported (it lived here)
 from client.gui.theme import DARK_THEME as T
 from client.gui.widgets import COMBO_ARROW_QSS
+from client.gui.working import WorkingLine
 
 REASONS = ("missing", "rejected", "settings")
 
@@ -238,14 +240,14 @@ class TokenDialog(QDialog):
             start_voice = voices.get(voices.DEFAULT_VOICE_FOR[windows_language()])
         self.ui_language = start_voice.language
 
-        self.title = QLabel("Ombri")
+        self.title = PlainLabel("Ombri")
         self.title.setObjectName("title")
         self.title.setFont(heading_font(QFont.Weight.Bold, 20))
-        self.intro = QLabel()
+        self.intro = PlainLabel()
         self.intro.setWordWrap(True)
         self.intro.setFont(body_font(QFont.Weight.Normal, 10.5))
 
-        self.language_label, self.voice_label, self.token_label = QLabel(), QLabel(), QLabel()
+        self.language_label, self.voice_label, self.token_label = PlainLabel(), PlainLabel(), PlainLabel()
         for lbl in (self.language_label, self.voice_label, self.token_label):
             lbl.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.language_box = QComboBox()
@@ -258,14 +260,14 @@ class TokenDialog(QDialog):
         self.field = QLineEdit()
         self.field.returnPressed.connect(self._submit)
         # Games the player named by voice (capture.py pass 4) - settings only.
-        self.remembered_label, self.remembered_info = QLabel(), QLabel()
+        self.remembered_label, self.remembered_info = PlainLabel(), PlainLabel()
         self.remembered_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.remembered_info.setFont(body_font(QFont.Weight.Normal, 10))
         self.forget_btn = QPushButton()
         self.forget_btn.clicked.connect(self._forget_games)
         # Lower the game while Ombri speaks (client/ducking.py) - settings only.
         duck_on, duck_level = load_duck_settings()
-        self.duck_label = QLabel()
+        self.duck_label = PlainLabel()
         self.duck_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.duck_box = QCheckBox()
         self.duck_box.setChecked(duck_on)
@@ -273,10 +275,10 @@ class TokenDialog(QDialog):
         self.duck_slider = QSlider(Qt.Orientation.Horizontal)
         self.duck_slider.setRange(1, 8)  # 10% .. 80%, in steps of 10
         self.duck_slider.setValue(max(1, min(8, round(duck_level * 10))))
-        self.duck_value = QLabel()
+        self.duck_value = PlainLabel()
         self.duck_value.setFont(body_font(QFont.Weight.Normal, 10))
         self.duck_box.toggled.connect(self._duck_changed)
-        self.rec_label = QLabel()
+        self.rec_label = PlainLabel()
         self.rec_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.rec_box = QCheckBox()
         self.rec_box.setChecked(load_show_in_recordings())
@@ -285,19 +287,19 @@ class TokenDialog(QDialog):
         # changed here: leaving it alone must not read as the player's "no".
         from client.config import _read_user_settings
         self.history_was_on = _read_user_settings().get("play_history") is True
-        self.history_label = QLabel()
+        self.history_label = PlainLabel()
         self.history_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.history_box = QCheckBox()
         self.history_box.setChecked(self.history_was_on)
         self.history_box.setFont(body_font(QFont.Weight.Medium, 10.5))
         # The follow-up window (client/main.py) - settings only.
-        self.follow_label = QLabel()
+        self.follow_label = PlainLabel()
         self.follow_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.follow_box = QCheckBox()
         self.follow_box.setChecked(load_follow_up_seconds() > 0)
         self.follow_box.setFont(body_font(QFont.Weight.Medium, 10.5))
         # "Ei, Ombri" / "chega" (client/voice_commands.py) - opt-in, settings only.
-        self.vcmd_label = QLabel()
+        self.vcmd_label = PlainLabel()
         self.vcmd_label.setFont(body_font(QFont.Weight.DemiBold, 10))
         self.voice_cmd_box = QCheckBox()
         self.voice_cmd_box.setChecked(load_voice_commands())
@@ -306,9 +308,12 @@ class TokenDialog(QDialog):
         for w in (self.language_box, self.voice_box, self.field):
             w.setFont(body_font(QFont.Weight.Medium, 10.5))
 
-        self.status = QLabel("")
+        self.status = PlainLabel("")
         self.status.setWordWrap(True)
         self.status.setFont(body_font(QFont.Weight.Normal, 10))
+
+        self.working = WorkingLine(size=13, color=T.text_secondary)  # the token being checked
+        self.working.hide()
 
         self.cancel_btn = QPushButton()
         self.cancel_btn.clicked.connect(self.reject)
@@ -360,6 +365,7 @@ class TokenDialog(QDialog):
         layout.addWidget(self.intro)
         layout.addLayout(grid)
         layout.addWidget(self.status)
+        layout.addWidget(self.working, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(buttons)
 
         self._fill_voices(start_voice.key)
@@ -435,7 +441,7 @@ class TokenDialog(QDialog):
         self.ui_language = self.language_box.currentData()
         self._fill_voices()
         self._relabel()
-        self.status.setText("")
+        self._set_status("", T.text_secondary)
 
     def selected_voice(self) -> str:
         return self.voice_box.currentData() or voices.DEFAULT_VOICE
@@ -454,7 +460,11 @@ class TokenDialog(QDialog):
         threading.Thread(target=play, daemon=True).start()
 
     # -- saving ----------------------------------------------------------------
-    def _set_status(self, text: str, color: str) -> None:
+    def _set_status(self, text: str, color: str, waiting: bool = False) -> None:
+        """While waiting the working line shows the words; `status` keeps them."""
+        self.status.setVisible(not waiting)
+        self.working.setVisible(waiting)
+        self.working.set_text(text if waiting else "", waiting)
         self.status.setText(text)
         self.status.setStyleSheet(f"color: {color};")
 
@@ -479,7 +489,7 @@ class TokenDialog(QDialog):
         self.field.setText(clean_token(self.field.text()))
         self.ok_btn.setEnabled(False)
         self.field.setEnabled(False)
-        self._set_status(self._s("checking"), T.text_secondary)
+        self._set_status(self._s("checking"), T.text_secondary, waiting=True)
         self._poll.start()
 
     def _check_result(self) -> None:

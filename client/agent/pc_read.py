@@ -35,6 +35,13 @@ from client.agent.pc_base import (  # noqa: F401 - the base's, used here and by 
     MAX_TEXT_READ, _gpus, _scrub_value, _tail_text, _total_ram_gb, _windows_processes, pc_specs, ram_gb_from_bytes, scrub)
 
 FOLDERS = ("mods", "shaderpacks", "resourcepacks")
+# The loaders this app can enable a shader pack on (changes.SHADER_CONFIG has each one's settings file). The server
+# reads it in game_info: an app that does not say "forge" keeps the Fabric-or-NeoForge wall there (2026-12-24).
+SHADER_LOADERS = ("fabric", "neoforge", "forge")
+# Old Forge ports of Sodium, by the id inside the jar. Embeddium takes their place and the two together stop the game
+# (live, 2026-12-27). They only draw the game (no block, item or world data), but their file says "both sides", so
+# changes.set_aside knows them by name. game_info tells the server this app can (`swaps_renderers`).
+SWAPPED_RENDERERS = frozenset({"rubidium", "magnesium"})
 MAX_LISTED = 400                 # files per folder (a bigger folder: the rest are counted, not read)
 MAX_MOD_JSON = 256 * 1024        # fabric.mod.json is a few KB
 SUMMARY_LINES = 60
@@ -62,7 +69,17 @@ LAUNCHER_DEFAULT_RAM_GB = 2      # the official launcher's -Xmx when a profile s
 GAME_EXES = ("javaw.exe", "java.exe")
 OFFICIAL_LAUNCHER_EXES, OFFICIAL_LAUNCHER_TITLE = ("minecraftlauncher.exe", "minecraft.exe"), "Minecraft Launcher"
 LAUNCHER_EXES = ("minecraftlauncher.exe", "minecraft.exe", "tlauncher.exe")
-ACCOUNT_FILES = ("launcher_accounts.json", "launcher_accounts_microsoft_store.json", "TlauncherProfiles.json")
+ACCOUNT_FILES = ("launcher_accounts.json", "launcher_accounts_microsoft_store.json", "TlauncherProfiles.json",
+                 "tlauncher_profiles.json", "launcher_msa_credentials.bin", "launcher_msa_credentials_microsoft_store.bin",
+                 "launcher_entitlements.json", "launcher_entitlements_microsoft_store.json")
+_ACCOUNT_KEYS = {"".join(c for c in n.lower() if c.isalnum()) for n in ACCOUNT_FILES}
+
+
+def is_account_file(name: str) -> bool:
+    """`name` is one of the launchers' account files, whatever its case, "_" or "-" (TlauncherProfiles.json is also
+    written tlauncher_profiles.json) and whatever Windows ignores at the end of a name (dots, spaces, ":stream")."""
+    base = str(name).split(":", 1)[0].rstrip(". ")
+    return "".join(c for c in base.lower() if c.isalnum()) in _ACCOUNT_KEYS
 ACCOUNT_KEYS = {"name", "username", "displayName", "gamerTag", "userName", "playerName"}
 
 
@@ -441,6 +458,8 @@ def game_info(game_dir: str | Path | None = None, launcher_dir: str | Path | Non
         "launchers_found": launchers_found(root),
         "loader": loader or ("vanilla" if version_id else None),
         "version": game_version,
+        "shader_loaders": list(SHADER_LOADERS),
+        "swaps_renderers": True,
         "running": bool(game_open),
         "launcher_open": bool(launcher_open),
         **({"error_window": True} if crashed else {}),

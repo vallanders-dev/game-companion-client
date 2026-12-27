@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QPushButton, QV
 from client import links_store, own_keys, own_speech
 from client.gui import motion
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, OK_GREEN, TEXT_2, TEXT_3, _card, _label
+from client.gui.widgets import ALERT, OK_GREEN, TEXT_2, TEXT_3, _card, _label
 
 PROVIDER_NAMES = {"elevenlabs": "ElevenLabs", "openai": "OpenAI"}
 # How the providers' key pages name a permission (ElevenLabs > Developers > API Keys).
@@ -128,7 +128,7 @@ class KeyCard(QWidget):
         self._loading = False
         self.key.setText("")
         if self.failed_why:  # (code, detail): it failed in a turn this run (the voice loop told us)
-            self._status(ui(self.lang, "adv_failed_live", why=why_text(self.lang, *self.failed_why)), ACCENT)
+            self._status(ui(self.lang, "adv_failed_live", why=why_text(self.lang, *self.failed_why)), ALERT)
         else:
             self._status("", TEXT_3)
         self.relabel(self.lang)
@@ -190,7 +190,7 @@ class KeyCard(QWidget):
             return
         key = self.key.text().strip()
         if not key:
-            self._status(ui(self.lang, "adv_need_key"), ACCENT)
+            self._status(ui(self.lang, "adv_need_key"), ALERT)
             return
         self._busy = True
         self.relabel(self.lang)
@@ -214,7 +214,7 @@ class KeyCard(QWidget):
         self._busy = False
         self.key.setEnabled(True)
         if error is not None:
-            self._status(ui(self.lang, "adv_failed", why=why_text(self.lang, *error)), ACCENT)
+            self._status(ui(self.lang, "adv_failed", why=why_text(self.lang, *error)), ALERT)
             motion.fade_in(self.status, rise=0)
             self.relabel(self.lang)
             return
@@ -226,7 +226,7 @@ class KeyCard(QWidget):
             self._loading = False
             self._save(key=self.key.text())
         except OSError:
-            self._status(ui(self.lang, "adv_no_dpapi"), ACCENT)
+            self._status(ui(self.lang, "adv_no_dpapi"), ALERT)
             self.relabel(self.lang)
             return
         self.has_key = True
@@ -322,7 +322,7 @@ class AdvancedSection(QWidget):
         card = self.cards.get(category)
         if card is not None:
             card.failed_why = (code, detail)
-            card._status(ui(card.lang, "adv_failed_live", why=why_text(card.lang, code, detail)), ACCENT)
+            card._status(ui(card.lang, "adv_failed_live", why=why_text(card.lang, code, detail)), ALERT)
 
     @property
     def keys_path(self) -> Path | None:

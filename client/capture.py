@@ -773,6 +773,27 @@ def _not_a_game_exe(exe_path: Path) -> bool:
             or exe_path.stem.lower() in _NOT_GAME_EXES or _is_electron_app(exe_path))
 
 
+# On `_NOT_GAME_EXES` because their NAME is no game's, but the picture in the window can be one: Windows' frame round
+# a Store game (Minecraft Bedrock), a game streamed from another PC. There a title that names a game counts.
+_SHOWS_A_GAME_EXES = frozenset({"applicationframehost", "moonlight", "parsecd", "rustdesk", "anydesk", "teamviewer",
+                                "vmware", "virtualboxvm"})
+_CLOUD_PLAY_TITLES = ("xbox cloud gaming", "geforce now", "amazon luna", "boosteroid")  # played in a browser tab
+_LAUNCHER_TITLE_RE = re.compile(r"\blauncher\b", re.IGNORECASE)
+
+
+def _only_names_a_game(title: str, exe_path: Path | None) -> bool:
+    """The title has a game's name, but the window is not the game: its launcher ("Minecraft Launcher"), or a program
+    that is never one (a wiki page in the browser, a Discord channel, a folder). Counted as the game, they took the
+    real one's place in the recap trigger, and its end was never seen (2026-12-25)."""
+    if _LAUNCHER_TITLE_RE.search(title):
+        return True
+    if exe_path is None or exe_path.stem.lower() in _SHOWS_A_GAME_EXES:
+        return False
+    if any(service in title.lower() for service in _CLOUD_PLAY_TITLES):
+        return False
+    return _not_a_game_exe(exe_path)
+
+
 def clean_product_name(raw: str | None) -> str | None:
     """A product/file-description string as a game name, or None when it's
     empty or generic ("UnrealGame", "Unity Player", a launcher...)."""
@@ -1010,6 +1031,9 @@ def _match_foreground_window(aliases_path: Path) -> tuple[int, str] | None:
         if not canonical:
             continue
         if any(sub.lower() in title_lower for sub in entry.get("window_title_substrings", [])):
+            if _only_names_a_game(title, exe_path):
+                # None at once: no later pass may name it after its own title
+                return None
             return hit(canonical)
 
     # Pass 3 (2026-09-24, see launcher_lookup.py): neither a curated exe nor
@@ -1074,7 +1098,8 @@ def detect_game(aliases_path: Path) -> str | None:
     2. **Window title substrings** - a same-entry substring check, iterated
        in alias-file order; order-sensitive for genuine substring
        collisions (see the Ragnarök/"God of War" note in
-       `game_aliases.json`), left exactly as documented.
+       `game_aliases.json`), left exactly as documented. A launcher, or a
+       page about the game, is not the game (`_only_names_a_game()`).
     3. **Launcher metadata** (2026-09-24, see `launcher_lookup.py`) - if
        NEITHER of the above matched anything curated, ask the game's own
        Steam/Epic install metadata what it's called. This is what lets an

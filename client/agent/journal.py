@@ -7,7 +7,8 @@ Every change goes through a Journal, which RECORDS it before it happens and then
   move_aside(root, rel)         the file moved into <its folder>/.ombri-antigos/ - never deleted
 undo() walks the entries backwards and puts every byte back: a rewritten file gets its old bytes,
 a moved file comes back, a new file goes to .ombri-antigos/desfeitos/ (never deleted). A file the
-game or the player changed after the task is kept aside too before the old bytes go back.
+game or the player changed after the task is kept aside too before the old bytes go back; once the job
+is over, a settings file changed since only loses what the job wrote (client/agent/settings_back.py).
 
 The journal lives in the game folder (`<game>/.ombri-antigos/.journal/<task>/`), so Desfazer still
 works after the app restarts (`Journal.latest()`), and nothing about it leaves the PC.
@@ -24,6 +25,8 @@ import os
 import time
 import uuid
 from pathlib import Path
+
+from client.agent import settings_back
 
 OLD_DIR = ".ombri-antigos"          # same folder name client/mod_install.py moves old files into
 JOURNAL_DIR = ".journal"
@@ -95,8 +98,11 @@ def safe_root(path: str | Path, marks: tuple[str, ...] = GAME_MARKS) -> Path:
 
 
 def _check_rel(rel: str) -> str:
+    """A path under a root, as text. Never rooted: on Windows "/Users/x" is not absolute and has no drive, yet
+    `root / rel` drops the root's folders and lands at the top of its drive (audit, 2026-12-23)."""
+    rel = str(rel or "")
     p = Path(rel)
-    if p.is_absolute() or ".." in p.parts or not rel or p.drive:
+    if not rel or rel[0] in "/\\" or p.is_absolute() or ".." in p.parts or p.drive or p.root or p.anchor:
         raise Refused("path", rel[:60])
     return p.as_posix()
 
@@ -141,6 +147,9 @@ class Journal:
         if not self.task_id.replace("-", "").isalnum():
             raise Refused("task_id")
         self.accepted = accepted
+        # What the gamer's yes covers: the binds of the plan steps they accepted (cover()). None = the plan said
+        # nothing about what its steps touch (a server from before 2026-12-23): nothing to hold the yes to.
+        self.binds: list[dict] | None = None
         self.running_check = running_check
         self.entries: list[dict] = []
         self.undone = False
@@ -161,6 +170,18 @@ class Journal:
             raise Refused("no_pack", "this game has no pack: nothing in its folder is written")
         if self.anticheat():
             raise Refused("anticheat")
+
+    def cover(self, binds) -> None:
+        """Set once, at the yes: the binds of the steps the gamer accepted (client/agent_session.py _reply). From then
+        on client/agent/dispatch.py refuses any change that is neither one of them nor a repair of what this journal
+        did ("needs_yes"). The yes is for the plan on the card, not for whatever the server asks next."""
+        self.binds = None if binds is None else [dict(b) for b in binds if isinstance(b, dict)]
+
+    def end_yes(self) -> None:
+        """The job ended (its result came, or its connection died): the yes was for that job and ends with it. No
+        change, no launch check and no server-asked undo_all after this; undo() - the gamer's own Desfazer, by the
+        button or by voice - and the automatic rollback never needed the yes and keep working."""
+        self.accepted = False
 
     def anticheat(self) -> bool:
         if self._anticheat is None:  # looked at once per task
@@ -191,7 +212,14 @@ class Journal:
 
     # ---- storage ----------------------------------------------------------------------------------
     def path(self, root: str, rel: str) -> Path:
-        return self.roots[root] / _check_rel(rel)
+        """The backstop under every write, move and undo: whatever the caller checked, the path as written stays under
+        its root. Links are not followed here: a gamer's own `mods` folder linked to a shared one keeps working, and
+        refusing it is the owner's call (audit, 2026-12-23)."""
+        base = self.roots[root]
+        target = base / _check_rel(rel)
+        if base not in target.parents:
+            raise Refused("path", str(rel)[:60])
+        return target
 
     def _save(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -212,15 +240,39 @@ class Journal:
         if not task_id.replace("-", "").isalnum():
             raise Refused("task_id")
         doc = json.loads((game / OLD_DIR / JOURNAL_DIR / task_id / "journal.json").read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("roots"), dict) or not isinstance(doc.get("entries", []), list):
+            raise Refused("journal")
+        # Written for THIS folder, on this PC: a game folder copied from someone else (or a ready-made one)
+        # brings journals no job here ever wrote, and undoing one would move files this PC never checked.
+        try:
+            same = Path(str(doc["roots"].get("game") or "")).resolve() == game
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise Refused("journal")
         launcher = doc.get("roots", {}).get("launcher")
         j = cls(game, launcher_dir=launcher if launcher and Path(launcher).resolve() != game else None,
-                task_id=task_id, accepted=True, running_check=running_check, game=str(doc.get("game") or ""))
+                task_id=task_id, accepted=False, running_check=running_check, game=str(doc.get("game") or ""))
+        # accepted=False: a journal read back from disk can only undo. Its yes was for a job that is over, so no
+        # new change may ride on it (build plan 2026-12-23, B3); undo() never needed the yes.
         for e in doc.get("entries", []):
-            if e.get("root") not in j.roots:
+            if not isinstance(e, dict) or e.get("root") not in j.roots or e.get("op") not in ("write", "move"):
                 raise Refused("journal")
             for key in ("path", "from", "to"):
                 if key in e:
                     _check_rel(e[key])
+            # only the shapes this file writes (write_file, place, move_aside, move): undo() acts on them
+            if e["op"] == "write":
+                if "path" not in e or any(kept is not None and (
+                        not isinstance(kept, str) or not kept or kept != Path(kept).name or kept in (".", ".."))
+                        for kept in (e.get("before"), e.get("after"))):
+                    raise Refused("journal")  # a kept copy is a file of this journal's own folder, by name
+            else:
+                if "from" not in e or "to" not in e:
+                    raise Refused("journal")
+                aside = [OLD_DIR in Path(str(e[k])).parts for k in ("from", "to")]
+                if aside[0] == aside[1]:
+                    raise Refused("journal")  # a job only moves a file into .ombri-antigos, or back out of it
         j.entries = doc.get("entries", [])
         j.undone = bool(doc.get("undone"))
         return j
@@ -260,6 +312,8 @@ class Journal:
                  "before": self._blob(before) if before is not None else None,
                  "before_sha": hashlib.sha256(before).hexdigest() if before is not None else None,
                  "after_sha": hashlib.sha256(data).hexdigest()}
+        if before is not None and settings_back.mergeable(entry["path"]):
+            entry["after"] = self._blob(data)  # what the job wrote: a late undo takes only that out
         self._record(entry, lambda: (target.parent.mkdir(parents=True, exist_ok=True), _atomic_write(target, data)))
         return dict(entry)
 
@@ -306,6 +360,15 @@ class Journal:
         folder.mkdir(parents=True, exist_ok=True)
         os.replace(path, _free_name(folder, path.name))
 
+    def _without_ours(self, e: dict, before: bytes, now: bytes) -> bytes | None:
+        """The settings file as it is now, less what this entry wrote; None = put the whole old copy back (a job from
+        before this was kept, a lost copy, a file that no longer reads)."""
+        try:
+            after = (self.dir / e["after"]).read_bytes()
+        except (KeyError, TypeError, OSError):
+            return None
+        return settings_back.put_back(e["path"], before, after, now)
+
     def undo(self, *, force: bool = False) -> dict:
         """Every change of this task taken back, newest first.
         {"undone": n, "kept_aside": n, "problems": [..], "complete": bool}. `force` (the automatic
@@ -321,6 +384,7 @@ class Journal:
             self.check_running(launcher_too=any(e["root"] == "launcher" and e.get("path") == "launcher_profiles.json"
                                                 for e in self.entries))
         undone = kept = 0
+        aside: set[Path] = set()  # settings files whose newer version is kept already
         problems: list[str] = []
         for e in reversed(self.entries):
             try:
@@ -341,11 +405,20 @@ class Journal:
                             self._keep_aside(target)
                             kept += 1
                     else:
+                        data, want = (self.dir / e["before"]).read_bytes(), e["before_sha"]
                         if current is not None and current not in (e["after_sha"], e["before_sha"]):
-                            self._keep_aside(target)  # changed after the task: keep that version too
-                            kept += 1
-                        _atomic_write(target, (self.dir / e["before"]).read_bytes())
-                        if sha256_of(target) != e["before_sha"]:
+                            now = target.read_bytes()
+                            # the job is over: what the player changed in this file since is theirs. During the
+                            # job (a failed try taken back) only the check's own start wrote it: every byte goes back
+                            theirs = None if force or self.accepted else self._without_ours(e, data, now)
+                            if theirs is not None:
+                                data, want = theirs, hashlib.sha256(theirs).hexdigest()
+                            if target not in aside:
+                                self._keep_aside(target)  # changed after the task: keep that version too
+                                kept += 1
+                                aside.add(target)
+                        _atomic_write(target, data)
+                        if sha256_of(target) != want:
                             problems.append(f"verify {target.name}")
                             continue
                 undone += 1

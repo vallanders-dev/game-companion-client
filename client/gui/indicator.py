@@ -30,12 +30,13 @@ def eyes() -> bool:  # kept for older callers
 
 def draw(painter: QPainter, center: QPointF, box: float, state: str, t: float, *, level: float = 0.0,
          calm: bool = False, backing: QColor | None = None, ring: QColor | None = None,
-         look: tuple[float, float] | None = None) -> None:
+         look: tuple[float, float] | None = None, key: str | None = None, still: bool = False) -> None:
     """Draw the picked character (not the sphere) in a `box` square at `center`.
-    `look` (-1..1 each way): where the cursor is; the shadow's eyes follow it."""
+    `look` (-1..1 each way): where the cursor is; the shadow's eyes follow it.
+    `key` / `still`: the shadow's own eased motion, or none at all (shadow.draw_shadow)."""
     if STYLE == "shadow":
         from client.gui.shadow import draw_shadow
-        draw_shadow(painter, center, box, state, t, level=level, calm=calm, ring=ring, look=look)
+        draw_shadow(painter, center, box, state, t, level=level, calm=calm, ring=ring, look=look, key=key, still=still)
     else:
         from client.gui.eyes import draw_eyes
         draw_eyes(painter, center, box, state, t, level=level, calm=calm, backing=backing, ring=ring)

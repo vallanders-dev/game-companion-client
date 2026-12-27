@@ -16,13 +16,14 @@ import html
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from client.gui.plain import PlainLabel
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label
+from client.gui.widgets import ALERT, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label
 
 BUTTON_KEYS = {"yes": "agent_btn_yes", "only_mods": "agent_btn_only_mods", "no": "agent_btn_cancel",
                "cancel": "agent_btn_cancel", "undo": "agent_btn_undo"}
 # a step's mark: (glyph, color)
-MARKS = {"": ("○", TEXT_3), "running": ("●", ACCENT), "done": ("✓", OK_GREEN), "failed": ("✕", ACCENT),
+MARKS = {"": ("○", TEXT_3), "running": ("●", ALERT), "done": ("✓", OK_GREEN), "failed": ("✕", ALERT),
          "skipped": ("–", TEXT_3), "undone": ("↺", TEXT_2)}
 
 
@@ -68,40 +69,41 @@ class AgentCard(QWidget):
         phase = str(snap.get("phase") or "looking")
         job = str(snap.get("job") or "")
         title = ui(lang, "agent_title_crash" if job == "crash" else "agent_title_lag" if job == "lag" else "agent_title")
-        self._col.addWidget(_label(_esc(title), size=12, weight=600, color=TEXT_3))
+        if (snap.get("result") or {}).get("outcome") != "restored":  # an earlier job brought back to undo: nothing
+            self._col.addWidget(_label(title, size=12, weight=600, color=TEXT_3))  # is being fixed now
 
         if phase == "looking":
             line = snap.get("progress") or ui(lang, "agent_looking")
-            lab = _label(f"<span style='color:{ACCENT}'>●</span> {_esc(line)}", size=13, color=TEXT_2)
+            lab = _label(f"<span style='color:{ALERT}'>●</span> {_esc(line)}", size=13, color=TEXT_2, rich=True)
             lab.setWordWrap(True)
             self._col.addWidget(lab)
             if snap.get("cancelling"):
-                self._col.addWidget(_label(_esc(ui(lang, "agent_cancelling")), size=12, color=TEXT_3))
+                self._col.addWidget(_label(ui(lang, "agent_cancelling"), size=12, color=TEXT_3))
 
         for step in snap.get("steps") or []:
             self._col.addWidget(self._step_row(step))
 
         result = snap.get("result") or None
         if phase == "running" and snap.get("cancelling"):
-            self._col.addWidget(_label(_esc(ui(lang, "agent_cancelling")), size=12, color=TEXT_3))
+            self._col.addWidget(_label(ui(lang, "agent_cancelling"), size=12, color=TEXT_3))
         elif phase == "running" and snap.get("reply") == "only_mods":
-            self._col.addWidget(_label(_esc(ui(lang, "agent_only_mods_chosen")), size=12, color=TEXT_3))
+            self._col.addWidget(_label(ui(lang, "agent_only_mods_chosen"), size=12, color=TEXT_3))
         elif phase == "ending":
-            self._col.addWidget(_label(_esc(ui(lang, "agent_declining")), size=12, color=TEXT_3))
+            self._col.addWidget(_label(ui(lang, "agent_declining"), size=12, color=TEXT_3))
         elif phase == "plan":
-            safe = _label(_esc(ui(lang, "agent_safe")), size=12, color=TEXT_3)
+            safe = _label(ui(lang, "agent_safe"), size=12, color=TEXT_3)
             safe.setWordWrap(True)
             self._col.addWidget(safe)
         if result and result.get("say"):
             ok = result.get("outcome") == "verified"
-            lab = _label(_esc(result["say"]), size=13, color=TEXT if ok else TEXT_2)
+            lab = _label(str(result["say"]), size=13, color=TEXT if ok else TEXT_2)
             lab.setWordWrap(True)
             lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._col.addWidget(lab)
         if phase == "undoing":
-            self._col.addWidget(_label(_esc(ui(lang, "agent_undoing")), size=12, color=TEXT_3))
+            self._col.addWidget(_label(ui(lang, "agent_undoing"), size=12, color=TEXT_3))
         if snap.get("note"):
-            lab = _label(_esc(snap["note"]), size=12, color=TEXT_2)
+            lab = _label(str(snap["note"]), size=12, color=TEXT_2)
             lab.setWordWrap(True)
             self._col.addWidget(lab)
 
@@ -128,7 +130,8 @@ class AgentCard(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
         glyph, color = MARKS.get(str(step.get("state") or ""), MARKS[""])
-        mark = QLabel(f"<span style='color:{color}'>{glyph}</span>")
+        mark = PlainLabel(f"<span style='color:{color}'>{glyph}</span>")
+        mark.setTextFormat(Qt.TextFormat.RichText)
         mark.setFixedWidth(14)
         mark.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         h.addWidget(mark)
@@ -139,7 +142,7 @@ class AgentCard(QWidget):
             bits += f" <span style='color:{TEXT_3}'>· {_esc(tag)}</span>"
         if step.get("why"):
             bits += f"<br><span style='color:{TEXT_2}'>{_esc(step['why'])}</span>"
-        lab = _label(bits, size=13, color=TEXT if step.get("state") != "skipped" else TEXT_3)
+        lab = _label(bits, size=13, color=TEXT if step.get("state") != "skipped" else TEXT_3, rich=True)
         lab.setWordWrap(True)
         h.addWidget(lab, 1)
         return row

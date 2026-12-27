@@ -5,7 +5,10 @@ what is outside its closed list, even when the plan asks for it:
   install(j, plan)                    only the files a server-validated plan names, re-checked here
                                       by client/mod_install.check_plan() (Modrinth CDN, plain names,
                                       SHA-512 + size, the three folders); all downloads first, then
-                                      every file renamed into place; a file in the way is moved aside
+                                      Modrinth is asked which project the downloaded bytes are (a hash
+                                      sent with the address only proves the download): another project,
+                                      or a file it does not know, is refused; then every file renamed
+                                      into place; a file in the way is moved aside
   set_aside(j, folder, filename)      into <folder>/.ombri-antigos/, never deleted; a mod only when its
                                       own fabric.mod.json says it is client-side (a content mod taken
                                       out can cost blocks in a world: R1 - the player decides those)
@@ -23,11 +26,13 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
 from client import mod_install
 from client.agent import pc_read
+from client.agent.hide_secrets import HIDDEN, hide, is_secret_name
 from client.agent.journal import OLD_DIR, Journal, Refused, TaskFailed, _abort
 from client.agent.journal import rolls_back as _rolls_back
 
@@ -47,11 +52,15 @@ class NetworkDown(TaskFailed):
 # --------------------------------------------------------------------------- install
 
 @_rolls_back
-def install(j: Journal, plan: dict, *, fetch=None) -> dict:
+def install(j: Journal, plan: dict, *, fetch=None, lookup=None, projects=None, own_replaces: bool = False) -> dict:
     """Carry out the install steps of a validated plan. `fetch(url, to, size, sha512)` downloads one
-    file (default: client/mod_install.download, read at call time; a harness passes a stub)."""
+    file (default: client/mod_install.download, read at call time; a harness passes a stub).
+    `lookup(hashes)` -> {sha512: project id} is Modrinth's answer for the downloaded bytes (default:
+    mod_install.projects_of); `projects`: the only projects this step may place (the card's), None = any the
+    file itself names. `own_replaces`: the `replaces` names were worked out on this PC (resolve_slug), not sent."""
     j.guard()
     fetch = fetch or mod_install.download
+    lookup = lookup or mod_install.projects_of
     try:
         files = mod_install.check_plan(plan)
     except mod_install.InstallError as e:
@@ -68,30 +77,50 @@ def install(j: Journal, plan: dict, *, fetch=None) -> dict:
 
     # 1. every download into a temp file next to its target: nothing is in place yet
     parts: list[Path] = []
+    made: list[Path] = []  # folders this call made: gone again when nothing lands in them
     current = ""
     try:
         for f in files:
             current = f.get("title") or f["filename"]
             folder = root / f["folder"]
-            folder.mkdir(exist_ok=True)
+            if not folder.exists():
+                folder.mkdir()
+                made.append(folder)
             part = folder / f".{f['filename']}.ombri-part"
             parts.append(part)
             fetch(f["url"], part, f["size"], f["sha512"])
     except Exception as err:  # noqa: BLE001 - any failed download: back to exactly before the task
-        _drop(parts)
+        _drop(parts, made)
         _abort(j, NetworkDown, current, err)
 
-    # 2. local renames only; any failure (a jar Windows holds, the antivirus): everything back
+    # 2. which mod each file really is: Modrinth's answer for the bytes on this disk (build plan 2026-12-23, B2)
+    try:
+        _prove(j, root, files, parts, replaces, lookup, projects, own_replaces)
+    except BaseException:
+        _drop(parts, made)
+        raise
+
+    # 3. local renames only; any failure (a jar Windows holds, the antivirus): everything back
     written, moved, already = [], [], []
     try:
         _place_all(j, root, files, parts, replaces, written, moved, already)
+        for f in files:  # what landed is what was proven: the bytes did not change in between
+            if f["filename"] in written and mod_install._sha512_of(root / f["folder"] / f["filename"]) != f["sha512"]:
+                raise ValueError("placed bytes differ")
     except Exception as err:  # noqa: BLE001
         _drop(parts)
-        _abort(j, TaskFailed, "install", err)
+        try:
+            _abort(j, TaskFailed, "install", err)
+        finally:
+            _drop((), made)
     return {"ok": True, "tool": "install", "written": written, "moved_aside": moved, "already": already}
 
 
 _IRIS = "config/iris.properties"
+# The settings file of the mod that runs shader packs, by loader: a closed list, the server never sends a path.
+# Oculus is Iris for Forge: same keys, same "Using shaderpack: " log line (its source, read 2026-12-24).
+SHADER_CONFIG = {"fabric": _IRIS, "neoforge": _IRIS, "forge": "config/oculus.properties"}
+assert set(SHADER_CONFIG) == set(pc_read.SHADER_LOADERS)
 
 
 def _iris_config(data: bytes, name: str) -> bytes:
@@ -106,20 +135,27 @@ def _iris_config(data: bytes, name: str) -> bytes:
 
 
 def shader_on(root: Path, name: str, log: str) -> bool:
-    """Require Iris's selection in this launch as well as its saved settings."""
+    """Require the selection of Iris (or Oculus, on Forge) in this launch as well as its saved settings."""
     try:
-        data = (root / _IRIS).read_bytes()
         selections = [line.split("Using shaderpack: ", 1)[1].strip() for line in log.splitlines()
                       if "Using shaderpack: " in line]
-        return bool(selections and selections[-1] == name and (root / "shaderpacks" / name).is_file()
-                    and re.search(rb"(?m)^shaderPack=" + re.escape(name.encode("ascii")) + rb"\r?$", data)
-                    and re.search(rb"(?m)^enableShaders=true\r?$", data))
+        if not (selections and selections[-1] == name and (root / "shaderpacks" / name).is_file()):
+            return False
+        wanted = re.escape(name.encode("ascii"))
     except (OSError, UnicodeError):
         return False
+    for config in sorted(set(SHADER_CONFIG.values())):  # the log line is the mod's own word; either file may hold it
+        try:
+            data = (root / config).read_bytes()
+        except OSError:
+            continue
+        if re.search(rb"(?m)^shaderPack=" + wanted + rb"\r?$", data) and re.search(rb"(?m)^enableShaders=true\r?$", data):
+            return True
+    return False
 
 
 @_rolls_back
-def install_bundle(j: Journal, bundle: dict, *, fetch=None) -> dict:
+def install_bundle(j: Journal, bundle: dict, *, fetch=None, lookup=None) -> dict:
     j.guard()
     root = j.roots["game"].resolve()
     files = mod_install.check_plan(bundle)
@@ -132,38 +168,112 @@ def install_bundle(j: Journal, bundle: dict, *, fetch=None) -> dict:
         if f["folder"] != folder or not f["filename"].endswith(ext) or path.resolve() != path:
             raise ValueError("unexpected target")
     if shader:
-        path = root / _IRIS
+        config = SHADER_CONFIG.get(bundle.get("loader"))
+        if config is None:
+            raise ValueError("unexpected Iris selection")
+        path = root / config
         if path.resolve() != path or shader not in [f["filename"] for f in files]:
             raise ValueError("unexpected Iris selection")
         data = _iris_config(path.read_bytes() if path.exists() else b"", shader)
-    result = install(j, {"files": files}, fetch=fetch)
-    for f in files:
-        path = root / f["folder"] / f["filename"]
-        if hashlib.sha512(path.read_bytes()).hexdigest() != f["sha512"]:
-            raise ValueError("installed hash differs")
-    # A project slug need not equal its jar ID. Compare only after verifying the installed bytes.
-    mods = root / "mods"
-    targets = {f["filename"] for f in files if f["folder"] == "mods"}
-    ids = {mid for name in targets if isinstance(mid := pc_read.jar_info(mods / name).get("id"), str) and mid}
-    if ids:
-        for old in mods.glob("*.jar"):
-            if old.name in targets or not old.is_file() or old.resolve() != old:
-                continue
-            mid = pc_read.jar_info(old).get("id")
-            if isinstance(mid, str) and mid in ids:
-                j.move_aside("game", f"mods/{old.name}")
-                result["moved_aside"].append(old.name)
-    if shader:
-        j.write_file("game", _IRIS, data)
-        if (root / _IRIS).read_bytes() != data:
-            raise ValueError("Iris settings differ")
+    made = [root / name for name in sorted({f["folder"] for f in files}) if not (root / name).exists()]
+    result = install(j, {"files": files}, fetch=fetch, lookup=lookup)
+    # The files are in: from here a refusal is no longer "nothing done by this step" (build plan 2026-12-23, B4:
+    # the yes can end between the two halves). Any failure puts the whole job back, like install()'s own.
+    try:
+        for f in files:
+            path = root / f["folder"] / f["filename"]
+            if hashlib.sha512(path.read_bytes()).hexdigest() != f["sha512"]:
+                raise ValueError("installed hash differs")
+        # A project slug need not equal its jar ID. Compare only after verifying the installed bytes.
+        mods = root / "mods"
+        targets = {f["filename"] for f in files if f["folder"] == "mods"}
+        ids = {mid for name in targets if isinstance(mid := pc_read.jar_info(mods / name).get("id"), str) and mid}
+        if ids:
+            for old in mods.glob("*.jar"):
+                if old.name in targets or not old.is_file() or old.resolve() != old:
+                    continue
+                mid = pc_read.jar_info(old).get("id")
+                if isinstance(mid, str) and mid in ids:
+                    j.move_aside("game", f"mods/{old.name}")
+                    result["moved_aside"].append(old.name)
+        if shader:
+            j.write_file("game", config, data)
+            if (root / config).read_bytes() != data:
+                raise ValueError("Iris settings differ")
+    except TaskFailed:
+        raise
+    except Exception as err:  # noqa: BLE001 - Refused too
+        try:
+            _abort(j, TaskFailed, "install_bundle", err)
+        finally:
+            _drop((), made)  # a folder this step made is gone again once nothing is in it
     return {**result, "checked": [f["sha512"] for f in files], "configured": bool(shader)}
 
 
-def _drop(parts: list[Path]) -> None:
+def _prove(j, root, files, parts, replaces, lookup, projects, own_replaces) -> None:
+    """Every downloaded file must be the project it is said to be: another project, or a file Modrinth does not know,
+    fails the step and rolls the whole task back (TaskFailed, its title starting with the reason). Every file a
+    server-sent step would move aside - a name in `replaces`, or a different file already under the name the server
+    gave the new one - must be an older copy of that project, or in mods/ a client-side mod (the rule set_aside
+    keeps), else Refused. Modrinth not answering (asked twice) is a network failure, the task rolled back: never
+    "install anyway"."""
+    try:
+        shas = [mod_install._sha512_of(part) for part in parts]
+    except OSError as err:  # the file is gone or held (the antivirus): this PC's problem, not the internet's
+        _abort(j, TaskFailed, "install", err)
+    for f, sha in zip(files, shas):
+        if sha != f["sha512"]:
+            _abort(j, NetworkDown, f.get("title") or f["filename"], ValueError("hash"))
+    olds: dict[tuple[str, str], str] = {}  # (folder, name) of a file this step would move aside -> its hash
+    if not own_replaces:
+        for f, sha, names in zip(files, shas, replaces):
+            for name in dict.fromkeys([*names, f["filename"]]):
+                path = root / f["folder"] / name
+                if path.is_file():
+                    try:
+                        old = mod_install._sha512_of(path)
+                    except OSError:
+                        raise Refused("not_client_side" if f["folder"] == "mods" else "replaces_other", name) from None
+                    if old != sha:  # the very same file is left where it is (`already`)
+                        olds[(f["folder"], name)] = old
+    known = None
+    for last in (False, True):
+        try:
+            known = lookup([*shas, *olds.values()])
+            if not isinstance(known, dict):
+                raise ValueError("Modrinth reply")
+            break
+        except Exception as err:  # noqa: BLE001 - offline, Modrinth down or answering nonsense
+            if last:
+                _abort(j, NetworkDown, "modrinth", err)
+    for f, sha, names in zip(files, shas, replaces):
+        project = known.get(sha)
+        if not isinstance(project, str) or not project or not (f["project_id"] or projects):
+            # Modrinth does not know these bytes, or nothing says which mod they should be
+            _abort(j, TaskFailed, f"unknown_file: {f['filename']}", ValueError("unknown_file"))
+        if (f["project_id"] and project != f["project_id"]) or (projects is not None and project not in projects):
+            _abort(j, TaskFailed, f"not_that_mod: {f['filename']}", ValueError("not_that_mod"))
+        for name in dict.fromkeys([*names, f["filename"]]):
+            sha_old = olds.get((f["folder"], name))
+            if sha_old is None or known.get(sha_old) == project:
+                continue
+            if f["folder"] != "mods":
+                raise Refused("replaces_other", name)  # the gamer's own pack or shader, of another project
+            if pc_read.jar_info(root / "mods" / name).get("side") != "client":
+                raise Refused("not_client_side", name)
+
+
+def _drop(parts, made=()) -> None:
+    """Temp files gone; a folder this call made is gone too when nothing is in it."""
     for part in parts:
         try:
             part.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for folder in reversed(list(made)):
+        try:
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
         except OSError:
             pass
 
@@ -248,8 +358,9 @@ def set_aside(j: Journal, folder: str, filename: str) -> dict:
     if not path.is_file():
         raise Refused("missing", filename)
     if folder == "mods":
-        side = pc_read.jar_info(path).get("side")
-        if side != "client":
+        info = pc_read.jar_info(path)
+        side = info.get("side")
+        if side != "client" and info.get("id") not in pc_read.SWAPPED_RENDERERS:
             raise Refused("not_client_side", f"{filename} is {side or 'unknown'}")
     j.move_aside("game", f"{folder}/{filename}")
     return {"ok": True, "tool": "set_aside", "moved_aside": [filename], "to": OLD_DIR}
@@ -280,6 +391,8 @@ def check_option(key: str, value) -> str:
 
 
 # What a ready-made graphics preset ("fancy") writes over at every start (Minecraft 26.3, asked of the game 2026-12-22)
+# the `version:` options.txt carries in the oldest game seen with presets (26.3; its jar read, 2026-12-26)
+PRESET_SINCE = 5023
 PRESET_KEYS = frozenset({
     "renderDistance", "simulationDistance", "biomeBlendRadius", "entityShadows", "entityDistanceScaling", "mipmapLevels",
     "particles", "renderClouds", "cloudRange", "weatherRadius", "prioritizeChunkUpdates", "maxAnisotropyBit",
@@ -299,12 +412,19 @@ def _option_line(lines: list[bytes], key: str) -> tuple[int, bytes] | None:
 
 def _own_preset(lines: list[bytes], changed) -> bool:
     """A setting the preset owns was changed: the preset goes to "custom", as the game's own menu does, or the game puts
-    the old value back when it starts. `changed`: only the keys whose value is new. True when the line changed."""
+    the old value back when it starts. `changed`: only the keys whose value is new. True when the line changed.
+    A game that has presets but no line for one yet starts as if it said "fancy" (live run, 2026-12-25): the line is
+    added. An older game never gets a key it does not know."""
     if not PRESET_KEYS.intersection(changed):
         return False
     hit = _option_line(lines, "graphicsPreset")
     if hit is None:
-        return False
+        at = _option_line(lines, "version")
+        number = lines[at[0]][len(at[1]):].strip() if at else b""
+        if not number.isdigit() or int(number) < PRESET_SINCE:
+            return False
+        lines.insert(at[0] + 1, b'graphicsPreset:"custom"' + (b"\r" if lines[at[0]].endswith(b"\r") else b""))
+        return True
     i, prefix = hit
     new = prefix + b'"custom"' + (b"\r" if lines[i].endswith(b"\r") else b"")
     was, lines[i] = lines[i], new
@@ -440,7 +560,7 @@ def _settings_path(j: Journal, rel: str) -> tuple[Path, str]:
     low = rel.lower()
     if not (low == "options.txt" or low.startswith("config/")):
         raise Refused("settings_folder", rel[:60])  # options.txt and config/ only: never saves/, never the launcher's
-    if p.name in pc_read.ACCOUNT_FILES or any(w in p.name.lower() for w in ("token", "account", "auth", "password")):
+    if pc_read.is_account_file(p.name) or any(w in p.name.lower() for w in ("token", "account", "auth", "password")):
         raise Refused("private", p.name)
     path = j.roots["game"] / rel
     real = path.resolve()
@@ -452,11 +572,15 @@ def _settings_path(j: Journal, rel: str) -> tuple[Path, str]:
 
 
 def _scalar(value) -> str:
+    if HIDDEN in str(value):
+        raise Refused("settings_value", "a hidden value")  # what the model saw instead of a password: never written
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
-    if isinstance(value, str) and "\n" not in value and len(value) <= 200:
+    # one line, always: "\r", "\x0b", "\x85" or "\u2028" end a line for some reader and would add a key of their own
+    if isinstance(value, str) and len(value) <= 200 and not any(
+            unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in value):
         return value
     raise Refused("settings_value", str(value)[:40])
 
@@ -488,6 +612,13 @@ def _edit_lines(data: bytes, changes: dict, toml: bool) -> tuple[bytes, dict]:
         else:
             raise Refused("settings_key", str(key)[:60])  # never a key the file doesn't have
     return b"\n".join(lines), done
+
+
+def _told(done: dict) -> dict:
+    """What leaves this PC about a change: the old value of a password or token never does."""
+    def old(key, value):
+        return HIDDEN if is_secret_name(key) and not isinstance(value, bool) else hide(value) if isinstance(value, str) else value
+    return {k: {**d, "from": old(k, d["from"])} for k, d in done.items()}
 
 
 @_rolls_back
@@ -550,9 +681,9 @@ def edit_settings(j: Journal, rel: str, changes: dict) -> dict:
             except (ValueError, UnicodeDecodeError):
                 raise Refused("settings_parse", path.name) from None
     if new == data:
-        return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": done, "unchanged": True}
+        return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": _told(done), "unchanged": True}
     j.write_file("game", path.relative_to(j.roots["game"].resolve()).as_posix(), new)
-    return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": done}
+    return {"ok": True, "tool": "edit_settings", "file": path.name, "changed": _told(done)}
 
 
 # --------------------------------------------------------------------------- use_download
@@ -675,7 +806,8 @@ def copy_worlds(j: Journal, *, today: str | None = None, disk_free=None) -> dict
     if not saves.is_dir():
         return out
     dest_root = root / OLD_DIR / WORLD_COPY_DIR
-    assert root.resolve() in dest_root.resolve().parents, dest_root
+    if root.resolve() not in dest_root.resolve().parents:
+        raise Refused("folder", "copies outside the game folder")  # a check `python -O` keeps, unlike an assert
     worlds = []
     for w in saves.iterdir():
         level = w / "level.dat"
@@ -700,7 +832,8 @@ def copy_worlds(j: Journal, *, today: str | None = None, disk_free=None) -> dict
             break
         part = dest_root / f".{w.name}-{day}.ombri-part"
         if part.exists():
-            assert dest_root.resolve() in part.resolve().parents, part
+            if dest_root.resolve() not in part.resolve().parents:
+                raise Refused("folder", "copy outside the copies folder")
             shutil.rmtree(part)  # our own unfinished copy from a crash, under our own folder
         dest_root.mkdir(parents=True, exist_ok=True)
         try:
@@ -737,14 +870,25 @@ def scan_file(path: Path, *, run=None) -> str:
     return {0: "clean", 2: "threat"}.get(code, "no_antivirus")
 
 
+# Cheat clients never installed from Downloads: the names of server/mod_lists/cheat_clients.json (slugs and titles),
+# as _plain() writes them. The server sends no list with the step, so this one is what holds (the harness keeps the
+# two the same). Matched whole, against the mod's own id and name: "Impactful Trees" is not "Impact".
+CHEAT_CLIENTS = frozenset({"meteor", "meteor client", "wurst", "wurst client", "liquidbounce", "liquidbounce client",
+                           "aristois", "aristois client", "impact", "impact client"})
+
+
+def _plain(name) -> str:
+    return " ".join(str(name or "").lower().replace("-", " ").replace("_", " ").split())
+
+
 @_rolls_back
 def use_download(j: Journal, file_name: str, game_version: str, loader: str = "fabric", *, cheats=(),
                  downloads: Path | None = None, scan=None, now: float | None = None) -> dict:
     """A mod the gamer downloaded themselves, copied (never moved) into mods/ after it proves to be a mod for this game,
-    is not a cheat client, and Windows' antivirus finds nothing."""
-    import shutil  # noqa: PLC0415
+    is not a cheat client, and Windows' antivirus finds nothing. The file is read ONCE, into a copy of Ombri's own
+    beside the game's mods: that copy is what is checked, scanned and placed, so a file changed in Downloads
+    meanwhile changes nothing (build plan 2026-12-23, B2)."""
     import time  # noqa: PLC0415
-    import zipfile  # noqa: PLC0415
     j.guard()
     name = str(file_name or "")
     if Path(name).name != name or not name.lower().endswith(".jar") or not _FILENAME_RE.match(name):
@@ -753,11 +897,46 @@ def use_download(j: Journal, file_name: str, game_version: str, loader: str = "f
     src = folder / name
     if not src.is_file() or src.resolve().parent != folder.resolve():
         raise Refused("download_missing", name)
-    st = src.stat()
-    if st.st_size > DOWNLOAD_MAX:
-        raise Refused("download_big", name)
-    if (now or time.time()) - st.st_mtime > DOWNLOAD_DAYS * 86400:
-        raise Refused("download_old", name)
+    mods = j.roots["game"] / "mods"
+    aside = mods / OLD_DIR
+    made = [d for d in (mods, aside) if not d.exists()]
+    part = aside / f".{name}.ombri-part"
+    try:
+        try:
+            fin = open(src, "rb")  # noqa: SIM115 - closed below
+        except OSError:
+            raise Refused("download_missing", name) from None
+        with fin:
+            st = os.fstat(fin.fileno())
+            if st.st_size > DOWNLOAD_MAX:
+                raise Refused("download_big", name)
+            if (now or time.time()) - st.st_mtime > DOWNLOAD_DAYS * 86400:
+                raise Refused("download_old", name)
+            try:
+                aside.mkdir(parents=True, exist_ok=True)
+                with open(part, "wb") as fout:
+                    copied = 0
+                    while chunk := fin.read(1024 * 1024):
+                        copied += len(chunk)
+                        if copied > DOWNLOAD_MAX:  # it grew while being read
+                            raise Refused("download_big", name)
+                        fout.write(chunk)
+            except OSError:  # Ombri's own copy can't be written (disk full, the folder held): nothing was changed
+                raise Refused("download_copy", name) from None
+        return _use_copy(j, part, name, game_version, loader, cheats, scan)
+    finally:
+        try:
+            part.unlink(missing_ok=True)
+            for d in reversed(made):  # a folder made only for the copy, when nothing was placed
+                if not any(d.iterdir()):
+                    d.rmdir()
+        except OSError:
+            pass
+
+
+def _use_copy(j: Journal, src: Path, name: str, game_version: str, loader: str, cheats, scan) -> dict:
+    """use_download's checks and placing, all on Ombri's own copy `src` (never the file in Downloads again)."""
+    import zipfile  # noqa: PLC0415
     info = pc_read.jar_info(src)
     if info.get("loader") is None:
         raise Refused("not_a_mod", name)
@@ -778,22 +957,14 @@ def use_download(j: Journal, file_name: str, game_version: str, loader: str = "f
         return {"ok": False, "tool": "use_download", "refused": "not_for_this_game", "made_for": mc}
     blocked = {str(c).lower() for c in cheats or ()}
     words = {str(info.get("id") or "").lower(), str(meta.get("name") or "").lower()}
-    if words & blocked or any(b and b in w for b in blocked for w in words):
+    if words & blocked or any(b and b in w for b in blocked for w in words) or {_plain(w) for w in words} & CHEAT_CLIENTS:
         raise Refused("cheat", name)
     verdict = scan_file(src, run=scan)
     if verdict != "clean":
         raise Refused("antivirus_" + verdict, name)  # a threat or no antivirus: nothing installed, the file stays
-    mods = j.roots["game"] / "mods"
-    mods.mkdir(exist_ok=True)
-    if (mods / name).exists():
+    if (j.roots["game"] / "mods" / name).exists():
         j.move_aside("game", f"mods/{name}")
-    part = mods / f".{name}.ombri-part"
-    shutil.copyfile(src, part)
-    try:
-        j.place("game", part, f"mods/{name}")
-    finally:
-        if part.exists():
-            part.unlink()
+    j.place("game", src, f"mods/{name}")
     return {"ok": True, "tool": "use_download", "installed": name, "mod": info.get("id"), "scanned": True}
 
 

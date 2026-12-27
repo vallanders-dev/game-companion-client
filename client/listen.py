@@ -52,6 +52,10 @@ _STOP_TONE_HZ = 440.0      # one octave down: "heard you, stop talking"
 # two, but a two-note chime is structurally unmistakable even by ear alone.
 _CONFIRM_NOTES = ((659.25, 0.09), (987.77, 0.13))  # E5, then B5
 _CONFIRM_GAP = 0.02  # seconds of silence between the two notes
+# "Heard you" at the end of a take: its own sound (owner, 2026-12-23), since the 440 Hz beep also means "that failed".
+# Made in ElevenLabs, 16-bit mono 44.1 kHz; missing or unreadable = the beep.
+HEARD_SOUND = Path(__file__).resolve().parent / "assets" / "heard.wav"
+_heard_wave = None
 
 
 # The voiced start cue (2026-11-22, Prime's test: "a yes in the voice instead of a
@@ -133,6 +137,23 @@ def play_stop_tone() -> None:
     loop that need a free, local, audible signal - main.py uses it when the
     daily API cap blocks a spoken reply and no cached MP3 exists."""
     _play_tone(_STOP_TONE_HZ)
+
+
+def _play_heard_sound() -> None:
+    """The end of a take that heard the player. Read once, then played from memory."""
+    global _heard_wave
+    try:
+        if _heard_wave is None:
+            import numpy as np
+
+            with wave.open(str(HEARD_SOUND), "rb") as w:
+                if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (_TONE_SAMPLE_RATE, 1, 2):
+                    raise ValueError("heard.wav: 16-bit mono 44.1 kHz expected")
+                _heard_wave = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    except Exception:  # noqa: BLE001 - a bad asset never costs the cue
+        _play_tone(_STOP_TONE_HZ)
+        return
+    _play_wave(_heard_wave)
 
 
 def play_confirm_tone() -> None:
@@ -478,11 +499,11 @@ def record_until_silence(
 ) -> bytes | None:
     """Record the mic until it goes quiet, then return WAV bytes.
 
-    ``cue``: Ombri's "Oi?" the moment the mic is live (default: with ``start_tone``). Every open mic says it
-    (owner, 2026-12-22). ``mute_cue``: the mic hears nothing until it has ended, for a take that may answer a
+    ``cue``: Ombri's "Oi?" the moment the mic is live (default: with ``start_tone``). A mic the player opens says it;
+    the follow-up window, which opens by itself, does not (owner, 2026-12-23). ``mute_cue``: the mic hears nothing until it has ended, for a take that may answer a
     question: on speakers its echo is a word ("Yes?" alone would be the yes to a plan).
 
-    The follow-up window (client/main.py) records with ``start_tone=False`` and ``cue=True``, ``abort`` (a callable polled every block;
+    The follow-up window (client/main.py) records with ``start_tone=False``, ``abort`` (a callable polled every block;
     True ends the recording at once with ``None`` - a key was pressed) and
     ``min_speech_onset`` (seconds of speech blocks needed before the take
     counts as speech, so a cough or a game sound doesn't open a paid turn).
@@ -748,7 +769,7 @@ def record_until_silence(
     # Confirms "heard you, stop talking" - the direct fix for the earlier
     # duplicate-speech bug, where the player wasn't sure they'd been heard
     # and repeated themselves within the silence-hang window.
-    _play_tone(_STOP_TONE_HZ)
+    _play_heard_sound()
 
     audio = np.concatenate(blocks)
     # Keep audio up to speech_pad_ms past the last block Silero actually

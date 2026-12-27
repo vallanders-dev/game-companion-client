@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import threading
 from pathlib import Path
 
@@ -62,11 +63,16 @@ def report(category: str, key: str, exc: own_speech.OwnSpeechError) -> None:
         pass
 
 
+# Ombri's own "Oi?" / "Yes?" / "¿Sí?", heard by the mic on speakers: the same rule as server/session.py without_own_ack
+_OWN_ACK = re.compile(r"^\s*(?:oi|yes|¿?\s*s[ií])\s*\?[\s.!?,]*(?=\w|¿|¡)", re.IGNORECASE)
+
+
 def own_transcribe(own: tuple[str, str, str], wav: bytes, language: str) -> str | None:
     """The question's words, or None when the player's ears failed (use Ombri's)."""
     provider, key, _voice = own
     try:
-        return own_speech.transcribe(provider, key, wav, language)
+        words = own_speech.transcribe(provider, key, wav, language)
+        return _OWN_ACK.sub("", words, count=1) if words else words
     except own_speech.OwnSpeechError as exc:
         report("ears", key, exc)
         return None

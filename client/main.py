@@ -87,10 +87,12 @@ from client.recap_trigger import RecapTrigger
 from client.chat_inbox import ChatInbox
 from client.task_notices import TaskNotices
 from client import fixed_audio, own_voice, pending_writes, skin_install, skin_save
+from client import news as news_rules
 from client.music import MusicControl, PanePlayer, result_message as music_result
 from client.proc import NO_WINDOW, own_python_flags
 from client.speech import AudioOut
 from client.launcher import install_launcher, relaunch_as_ombri, windowed_python
+from client import unelevated
 from client.updater import check_for_update
 from client.voice_commands import VoiceListener, guide_word, listener_language
 
@@ -374,7 +376,7 @@ def _listen_for_follow_up(settings, triggers: list, seconds: float,
             min_duration=settings.mic_min_duration,
             vad_threshold=max(settings.mic_vad_threshold, FOLLOW_UP_VAD_THRESHOLD),
             speech_pad_ms=settings.mic_speech_pad_ms, no_speech_timeout=seconds,
-            start_tone=False, cue=True, mute_cue=True, abort=key_pressed, min_speech_onset=onset,
+            start_tone=False, abort=key_pressed, min_speech_onset=onset,
             smart_turn=getattr(settings, "smart_turn", True), live=live,
         )
     live_id = _live_result(live, wav, heard)
@@ -1845,7 +1847,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
     global _SESSION
     _SESSION = session
     print(t("connected", name=display_name))
-    _UI.connection("ok")
+    _UI.connection("ok", str(display_name or ""))
     # Reconnects in the background whenever the connection drops, so a
     # question never waits for it (and the window's status stays true).
     def on_keepalive(status: str) -> None:
@@ -1854,7 +1856,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
             _UI.features(session.features)  # a reconnect may have landed on an updated server
     session.start_keepalive(on_status=on_keepalive)
     _start_agent(session)
-    last_played.start(on_known=_INSTALLED.warm)  # "atualiza meus mods" with no game open
+    last_played.start(on_known=_game_dir_known)  # "atualiza meus mods" with no game open
     if session.usage:
         _UI.usage(*session.usage)
     _UI.features(session.features)  # "notes" shows the "Minhas notas" page
@@ -1880,6 +1882,7 @@ def cmd_ask(_args: argparse.Namespace) -> int:
                "pad": _short_combo(describe_combo(gamepad.combo)) if gamepad.available else None}
     _send_ui_info(ui_keys)
     _show_announcement(session.announce)
+    _news_start(session)
     _show_survey(session)
     _ask_share_questions(session)
     threading.Thread(target=_watch_for_updates, name="update-watch", daemon=True).start()
@@ -2690,6 +2693,18 @@ def _start_agent(session) -> None:
                                      own_say=_agent_own_say, play_stream=_agent_play_stream)
     _AGENT = agent_session.AgentSession(ui=_UI, voice=voice, session=session, lang=voices.get(_voice).language,
                                         game_dir=_agent_game_dir, telemetry=telemetry)
+    # a job of an earlier run that can still be undone: the tray menu offers it (off this thread: it reads the disk)
+    threading.Thread(target=_AGENT.undo_offer, name="agent-undo-offer", daemon=True).start()
+
+
+def _game_dir_known(game_dir) -> None:
+    """The game folder was just read (client/last_played.py, every 20 s): the mods are hashed, and the tray's
+    "Desfazer o último trabalho" follows what that folder still has to undo."""
+    try:
+        _INSTALLED.warm(game_dir)
+    finally:
+        if _AGENT is not None:
+            _AGENT.undo_offer()
 
 
 def _on_ui_command(cmd: str) -> None:
@@ -2755,6 +2770,9 @@ def _on_ui_command(cmd: str) -> None:
         action, _, task_id = cmd.removeprefix("agent:").partition(":")
         if _AGENT is not None:
             _AGENT.click(action, task_id)  # the card's own button: a clear yes / cancel / Desfazer
+    elif cmd == "agent_last":  # the tray's "Desfazer o último trabalho": that job's small card, nothing undone yet
+        if _AGENT is not None:
+            _AGENT.restore_last(max(_SKIN["at"], _CHANGED["at"]))
     elif cmd == "skin_save":
         _skin_save()  # the skin card's own button
     elif cmd == "skin_add":
@@ -2764,6 +2782,108 @@ def _on_ui_command(cmd: str) -> None:
     elif cmd.startswith("rate:"):
         tid, _, value = cmd.removeprefix("rate:").rpartition(":")
         _rate_answer(tid, value)
+    elif cmd == "news_wanted":   # the window came up
+        threading.Thread(target=_news_offer, name="news", daemon=True).start()
+    elif cmd.startswith("news_open:"):   # Settings' Novidades row
+        threading.Thread(target=_news_offer, args=(cmd.removeprefix("news_open:"),), name="news", daemon=True).start()
+    elif cmd.startswith("news_seen_again:"):
+        _news_closed(cmd.removeprefix("news_seen_again:"), again=True)
+    elif cmd.startswith("news_seen:"):
+        _news_closed(cmd.removeprefix("news_seen:"))
+
+
+# -- the news panel (client/news.py, client/gui/news_panel.py; docs/plans/2026-12-25_news_panel.md) --
+_NEWS_LOCK = threading.Lock()      # one offer at a time; the images are fetched once per run whatever the count
+_NEWS_OFFERED: set[str] = set()    # ids sent to the UI in this run: the only ones a close may write
+_NEWS_IMAGES: dict[str, bytes | None] = {}   # every image the server announced, fetched once per run
+
+
+def _news_images(session, items: list) -> None:
+    """Fetches the image of EVERY announcement received, shown or not, once per run. Asking only for
+    the one about to be shown would tell the server's logs which game this PC has played."""
+    for item in items:
+        name = item.get("image")
+        if name and name not in _NEWS_IMAGES:
+            _NEWS_IMAGES[name] = news_rules.fetch_image(session.http_base, name)
+
+
+def _game_running() -> bool:
+    """A game is running on this PC, in front or behind (Harry, 2026-12-25: someone who brings Ombri's
+    window up in the middle of a game wants to ask something, not read news). Three signs: a known game
+    owns the foreground window; the game last matched in this run is still alive; a program named in
+    the game list, or one the player taught Ombri, is running. Unsure counts as a game: the panel waits."""
+    try:
+        if _game_in_front():
+            return True
+        last = capture.last_game_process()
+        if last and capture.game_process_alive(last[1], last[2]):
+            return True
+        stem = capture._normalize_exe_stem   # as detect_game: witcher3_dx12.exe and Game-Win64-Shipping.exe are the game
+        names = {stem(str(name)) for row in capture.load_game_aliases(load_client_settings().game_aliases_path)
+                 if isinstance(row, dict) for name in row.get("process_names") or []}
+        names |= {stem(Path(exe).name) for exe in capture._remembered_games()}
+        return bool((names - {""}) & {stem(exe) for exe in skin_install.running_exes()})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[news] can't tell if a game is running ({type(exc).__name__}): the panel waits")
+        return True
+
+
+def _news_items(session) -> list:
+    """The session's cleaned announcements; a session without any (an older server, a stand-in) has none."""
+    items = getattr(session, "news", None)
+    return items if isinstance(items, list) else []
+
+
+def _news_offer(reopen_id: str | None = None) -> None:
+    """Sends the UI the announcement to show now, if any. With `reopen_id`, that one whatever the
+    week and the seen list say (the player asked for it). Never raises: it runs on its own thread."""
+    session = _SESSION
+    items = _news_items(session)
+    if not items:
+        return
+    # One offer at a time, and a second one waits its turn instead of being dropped: the first may have
+    # reached a window that was not up yet (the window then drops it), and the one that follows the
+    # window's own "I am up" must not be lost with it. The downloads are capped and done once per run.
+    with _NEWS_LOCK:
+        _news_offer_locked(session, items, reopen_id)
+
+
+def _news_offer_locked(session, items: list, reopen_id: str | None) -> None:
+    try:
+        _news_images(session, items)
+        if reopen_id is not None:
+            item = next((it for it in items if it["id"] == reopen_id), None)
+        else:
+            item = news_rules.pick(items, news_rules.load_seen(), news_rules.played_games(),
+                                   time.time(), _game_running())
+        card = news_rules.card(item, texts.language()) if item else None
+        if card is None:
+            return
+        image = _NEWS_IMAGES.get(item.get("image"))
+        if reopen_id is None and (_game_running() or item["id"] in news_rules.load_seen()):
+            return   # a game started, or the panel was closed, while the images downloaded
+        card["again"] = reopen_id is not None   # comes back with the close: it doesn't restart the week
+        _NEWS_OFFERED.add(item["id"])
+        _UI.news(card, base64.b64encode(image).decode("ascii") if image else None)
+    except Exception as exc:  # noqa: BLE001 - an announcement never breaks the app
+        print(f"[news] not shown ({type(exc).__name__})")
+
+
+def _news_closed(news_id: str, again: bool = False) -> None:
+    """The panel was closed (any button): seen for good, kept on this PC only. `again`: it was one
+    reopened from Settings, which doesn't restart the week. Only an id this run really showed is
+    written, whatever the connection has become since."""
+    if news_id in _NEWS_OFFERED:
+        news_rules.mark_seen(news_id, counts=not again)
+
+
+def _news_start(session) -> None:
+    """After the connection: Settings gets the list, and the window, if it is up, gets its panel."""
+    items = _news_items(session)
+    lang = texts.language()
+    _UI.news_list([{"id": it["id"], "title": news_rules.text_for(it, lang)["title"]} for it in items])
+    if items:
+        threading.Thread(target=_news_offer, name="news", daemon=True).start()
 
 
 def _after_pick(detected: str | None, pick_shadow: str | None) -> tuple[str | None, str | None]:
@@ -2840,8 +2960,7 @@ def _restart_for_update() -> None:
     exe = windowed_python()
     flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     try:
-        subprocess.Popen([exe, "-m", "client.main", "--relaunched"], cwd=ROOT, creationflags=flags,
-                         close_fds=True)
+        unelevated.popen([exe, "-m", "client.main", "--relaunched"], cwd=str(ROOT), creationflags=flags)
     except OSError as exc:
         print(f"(não consegui reiniciar: {exc})")
         return
@@ -3158,7 +3277,9 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.call([sys.executable, "-m", "client.gui.token_dialog", "--reason", "settings"],
                         creationflags=own_python_flags())
         return 0
-    if not os.environ.get("_GC_JUST_UPDATED") and check_for_update():
+    # Never as administrator (client/unelevated.py): the update waits for the next ordinary start, or for the
+    # "new version" notice's button, which makes one.
+    if not os.environ.get("_GC_JUST_UPDATED") and not unelevated.raised() and check_for_update():
         # Run the freshly pulled code as a child in this same console (a
         # plain subprocess, not os.execv - on Windows execv detaches from
         # the console). The flag stops the child from checking again.

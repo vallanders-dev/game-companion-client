@@ -19,7 +19,8 @@ from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout, 
 
 from client import playlists_store
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label
+from client.gui.widgets import ALERT, TEXT, TEXT_2, TEXT_3, _label
+from client.gui.working import WorkingLine
 
 
 def _small() -> QPushButton:
@@ -63,6 +64,8 @@ class ServiceIcon(QWidget):
 class MoreButton(QPushButton):
     """"...": opens the rest of a service's row."""
 
+    ripple_shape = (0, 8)
+
     def __init__(self) -> None:
         super().__init__()
         self.setFixedSize(32, 32)
@@ -97,7 +100,7 @@ class YouTubeBody(QWidget):
         col.setSpacing(8)
         self.line = _label(size=13, color=TEXT)
         self.private = _label(size=12, color=TEXT_3)
-        self.sure = _label(size=13, color=ACCENT)
+        self.sure = _label(size=13, color=ALERT)
         self.enter, self.out, self.yes, self.no = _small(), _small(), _small(), _small()
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -107,6 +110,9 @@ class YouTubeBody(QWidget):
         for w in (self.line, self.private, self.sure):
             w.setWordWrap(True)
             col.addWidget(w)
+        self.working = WorkingLine(size=13, color=TEXT_2)  # in `line`'s place
+        self.working.hide()
+        col.insertWidget(0, self.working, 0, Qt.AlignmentFlag.AlignLeft)
         col.addLayout(row)
         self.enter.clicked.connect(self.sign_in)
         self.out.clicked.connect(lambda: self._ask(True))
@@ -149,6 +155,10 @@ class YouTubeBody(QWidget):
         free = self.player is not None and state in ("plays", "wall", "")
         signed = self.signed_in()
         self.line.setText(ui(lang, f"conn_yt_{self.shown()}"))
+        waiting = state == "closing"  # the player reopening
+        self.line.setVisible(not waiting)
+        self.working.setVisible(waiting)
+        self.working.set_text(self.line.text() if waiting else "", waiting)
         self.private.setText(ui(lang, "conn_yt_private"))
         self.sure.setText(ui(lang, "conn_yt_sure"))
         for b, key in ((self.enter, "in"), (self.yes, "yes"), (self.no, "no")):
@@ -306,10 +316,10 @@ class ServiceBody(QWidget):
 
     def _error(self, exc: playlists_store.PlaylistError) -> None:
         key = f"conn_err_link_{self.service}" if exc.code == "link" else f"conn_err_{exc.code}"
-        self._say(ui(self.lang, key), ACCENT)
+        self._say(ui(self.lang, key), ALERT)
 
     def say_not_saved(self) -> None:
-        self._say(ui(self.lang, "conn_err_disk"), ACCENT)
+        self._say(ui(self.lang, "conn_err_disk"), ALERT)
 
     def add(self) -> None:
         try:

@@ -71,12 +71,13 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QCursor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QWidget
 
 from client import video_player
-from client.gui import chat_view, hints as hints_mod, indicator, motion, pane_store
+from client.gui.plain import PlainLabel, plain_tip
+from client.gui import chat_view, hints as hints_mod, indicator, motion, pane_store, working
 from client.gui import overlay as ov
 from client.gui.build_pane import (ASSETS, FADE_MS, FRAME_MS, GLASS,
                                    RoundButton, _alpha, _RippleLayer, block_colors, card_order,
@@ -87,12 +88,17 @@ from client.gui.orb import draw_sphere, state_color
 from client.gui.plan_grid import PlanGrid
 from client.gui.shadow import HEAD_CY, HEAD_RX, HEAD_RY
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
+from client.gui import themes, tokens
+from client.gui.widgets import ALERT, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
 DEFAULT_AREA = 1 / 20   # of the screen's area (owner: "we don't want to occupy a large space")
 MIN_AREA = 1 / 40
 MAX_AREA = 1 / 8
 ASPECT = 16 / 9
+# What 1/20 of a 1080p screen gives. A smaller screen (1366x768, or 1080p at 150 %) gave 286x160, where a build guide lost
+# its layer line, its description and all but one material (2026-12-27): never smaller by itself, and a guide or the list
+# of builds not by hand either. A picture can still be dragged down to MIN_AREA.
+PANE_FLOOR = QSize(429, 241)
 MIN_ASPECT, MAX_ASPECT = 1.0, 2.4
 MARGIN = 16        # transparent room around the glass for its glow, inside the window
 PAD = 10           # the content's inset from the glass edge
@@ -113,8 +119,8 @@ PLATE_HOVER = "#262A33"
 PLATE_R = 8        # a plate's corners (the text plates; the buttons are circles)
 PLATE_PAD = 8      # the text's inset inside its plate
 # The open / close (owner 2026-11-27: "quick scale and fade", the in-app mock-up's option 2)
-OPEN_MS = 180
-CLOSE_MS = 120
+OPEN_MS = motion.PANE_OPEN
+CLOSE_MS = motion.PANE_CLOSE
 OPEN_FROM = 0.94   # the scale an open starts at
 CLOSE_TO = 0.96    # the scale a close ends at
 # A YouTube video (client/video_player.py; owner 2026-12-03): a 16:9 screen with our controls
@@ -167,7 +173,12 @@ def pane_size_for(screen: QSize, fraction: float = DEFAULT_AREA) -> QSize:
     """A 16:9 pane covering `fraction` of the screen's area."""
     area = max(1, screen.width() * screen.height()) * fraction
     w = math.sqrt(area * ASPECT)
-    return QSize(int(round(w)), int(round(w / ASPECT)))
+    return with_floor(QSize(int(round(w)), int(round(w / ASPECT))), screen)
+
+
+def with_floor(size: QSize, screen: QSize) -> QSize:
+    """At least PANE_FLOOR, and never past the screen."""
+    return size.expandedTo(PANE_FLOOR).boundedTo(QSize(screen.width() - 2 * MARGIN, screen.height() - 2 * MARGIN))
 
 
 def clamp_pane_size(w: int, h: int, screen: QSize) -> QSize:
@@ -219,7 +230,7 @@ def _reduced() -> bool:
 
 
 def _elide(label: QLabel, text: str) -> None:
-    label.setToolTip(text if len(text) > 24 else "")
+    label.setToolTip(plain_tip(text) if len(text) > 24 else "")
     label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(20, label.width() - 2)))
 
 
@@ -276,7 +287,7 @@ class CalmOrb(QWidget):
         c = QPointF(self.width() / 2, self.height() / 2)
         box = self.width() * 0.92
         t = time.monotonic() - self._t0
-        level = 0.5 + 0.5 * math.sin(2 * math.pi * t / 0.55)
+        level = 0.5 + 0.5 * math.sin(2 * math.pi * t / motion.LOOP_BEAT)
         if indicator.STYLE == "shadow":  # the mascot itself, not the gradient disc (owner, 2026-12-03)
             indicator.draw(p, c, float(self.width()), self.state, t, level=level)
         elif indicator.custom():
@@ -331,7 +342,7 @@ class _MaterialList(QWidget):
             p.drawText(QRectF(16, y, max(10, self.width() - 16 - right_w), self.ROW), Qt.AlignmentFlag.AlignVCenter,
                        fm.elidedText(name, Qt.TextElideMode.ElideRight, max(10, self.width() - 16 - right_w)))
             x0 = self.width() - right_w
-            p.setPen(QColor(TEXT_3 if dim else ACCENT))
+            p.setPen(QColor(TEXT_3 if dim else tokens.ACCENT))
             p.drawText(QRectF(x0, y, w_count, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, count)
             if rest:
                 p.setPen(QColor(TEXT_3))
@@ -442,7 +453,7 @@ class _PinButton(PaneButton):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(ACCENT))
+            p.setBrush(QColor(tokens.ACCENT))
             p.drawEllipse(QPointF(self.width() - 5.5, 5.5), 3.0, 3.0)
             p.end()
 
@@ -495,6 +506,54 @@ def paint_cover(p: QPainter, image: QImage, box: QRect, cache: list, radius: flo
     p.drawRoundedRect(QRectF(box).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
 
+class _WaitClock(QTimer):
+    """A view's waiting line (client/gui/working.py): says whether its light may move and repaints the
+    view while it does. This window sits over the game, so the line is still grey text unless we know
+    no game is in front (motion.game_known). Stopped when the wait ends and while the view is hidden."""
+
+    def __init__(self, view: QWidget) -> None:
+        super().__init__(view)
+        self._view = view
+        self.waiting = False
+        self._lit = False  # the last beat had the light: one more repaint takes it off
+        self.timeout.connect(self._beat)
+        view.installEventFilter(self)
+
+    def moving(self) -> bool:
+        return self.waiting and motion.enabled() and motion.game_known() and not motion.quiet(self._view)
+
+    def set_waiting(self, on: bool) -> None:
+        self.waiting = on
+        self._sync()
+
+    def paint(self, p: QPainter, rect: QRectF, text: str, font: QFont) -> None:
+        """`text` centred in `rect`. The light crosses the words, not the whole width of the view."""
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+        words = QFontMetricsF(font).boundingRect(rect, int(flags), text).adjusted(-2, -2, 2, 2)
+        working.paint_text(p, words, text, font, color=TEXT_2, moving=self.moving(), align=flags)
+
+    def _sync(self) -> None:
+        if self.waiting and self._view.isVisible() and motion.enabled():
+            if not self.isActive():
+                self.start(working.FRAME_MS)
+        else:
+            self.stop()
+
+    def _beat(self) -> None:
+        moving = self.moving()
+        if moving or self._lit:
+            self._view.update()
+        self._lit = moving
+        pace = working.FRAME_MS if moving else VIDEO_POLL_MS  # held still: only look again now and then
+        if self.interval() != pace:
+            self.setInterval(pace)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+            self._sync()
+        return False
+
+
 class _ShotBox(QWidget):
     """A step's real screenshot, fitted in whatever box the view gives it."""
 
@@ -503,10 +562,12 @@ class _ShotBox(QWidget):
         self.image = QImage()
         self._cache: list = [None, QSize()]
         self.waiting = ""  # no picture yet but one is coming: this line on a soft box, never the old grid
+        self.wait_clock = _WaitClock(self)
 
     def set_image(self, image: QImage | None, waiting: str = "") -> None:
         self.image = image if image is not None else QImage()
         self.waiting = waiting if self.image.isNull() else ""
+        self.wait_clock.set_waiting(bool(self.waiting))
         self._cache = [None, QSize()]
         self.update()
 
@@ -521,11 +582,9 @@ class _ShotBox(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(_alpha("#FFFFFF", 0.05))
                 p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
-                p.setPen(QColor(TEXT_2))
                 f = p.font()
                 f.setPixelSize(12)
-                p.setFont(f)
-                p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.waiting)
+                self.wait_clock.paint(p, QRectF(self.rect()), self.waiting, f)
                 p.end()
             return
         p = QPainter(self)
@@ -576,7 +635,7 @@ class PlanSwitch(QWidget):
         p.drawRoundedRect(r, 8, 8)
         half = r.width() / 2
         lit = QRectF(r.x() + 3 + (half if self.view == "plan" else 0), r.y() + 3, half - 6, r.height() - 6)
-        p.setBrush(QColor(ACCENT))
+        p.setBrush(QColor(tokens.ACCENT))
         p.drawRoundedRect(lit, 6, 6)
         f = p.font()
         f.setPixelSize(12)
@@ -693,7 +752,9 @@ class _GuideView(QWidget):
         w = max(20, self.width() - x)
         hint_h = 0
         if self.hint.text() and not self.hint.isHidden():  # (isVisible() is False while the pane is still hidden)
-            hint_h = min(self.height() // 2, self.hint.heightForWidth(w) or 16)
+            # whole when three rows of materials still fit under it, else half the height
+            room = max(self.height() // 2, self.height() - 3 * _MaterialList.ROW - 6)
+            hint_h = min(room, self.hint.heightForWidth(w) or 16)
             self.hint.setGeometry(x, 0, w, hint_h)
         self.materials.setGeometry(x, hint_h + (6 if hint_h else 0), w, max(0, self.height() - hint_h - (6 if hint_h else 0)))
 
@@ -717,7 +778,8 @@ class _GalleryView(QWidget):
         super().__init__()
         self.image = QImage()
         self._cache: list = [None, QSize()]
-        self.waiting = ""
+        self.waiting = ""  # the line where the picture goes: it is coming, or there is none
+        self.wait_clock = _WaitClock(self)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.name = _label(size=19, weight=700, color=TEXT)
         self.name.setParent(self)
@@ -727,9 +789,10 @@ class _GalleryView(QWidget):
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._name_text = ""
 
-    def set_build(self, name: str, image: QImage | None, waiting: str, hint: str) -> None:
+    def set_build(self, name: str, image: QImage | None, waiting: str, hint: str, coming: bool) -> None:
         self.image = image if image is not None else QImage()
         self.waiting = waiting if self.image.isNull() else ""
+        self.wait_clock.set_waiting(bool(self.waiting) and coming)  # "no picture yet" is not a wait
         self._cache = [None, QSize()]
         self._name_text = name[:1].upper() + name[1:]
         self.hint.setText(hint)
@@ -763,12 +826,10 @@ class _GalleryView(QWidget):
         if not self.image.isNull():
             paint_cover(p, self.image, self.rect(), self._cache, RADIUS)
         elif self.waiting:
-            p.setPen(QColor(TEXT_2))
             f = p.font()
             f.setPixelSize(13)
-            p.setFont(f)
-            p.drawText(self.rect().adjusted(PAD, FIT_TOP, -PAD, -self.band_rect().height()),
-                       Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.waiting)
+            self.wait_clock.paint(p, QRectF(self.rect().adjusted(PAD, FIT_TOP, -PAD, -self.band_rect().height())),
+                                  self.waiting, f)
         # the band under the name: dark enough to read white text on any picture
         band = self.band_rect()
         grad = QLinearGradient(0, band.y() - 18, 0, band.bottom())
@@ -820,7 +881,7 @@ class _ImageView(QWidget):
             parts.append(ui(lang, "pane_by", author=item["author"]))
         self._credit_text = " · ".join(p for p in parts if p)
         self.link.setVisible(bool(self.url))
-        self.link.setToolTip(ui(lang, "pane_source") + (f"\n{self.url}" if self.url else ""))
+        self.link.setToolTip(plain_tip(ui(lang, "pane_source") + (f"\n{self.url}" if self.url else "")))
         self._place()
         self.update()
 
@@ -951,6 +1012,7 @@ class _VideoView(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.message = ""
+        self.wait_clock = _WaitClock(self)
         self.lang = "pt"
         self.closes = False  # what `sign` does: closes YouTube's window, or opens it
         self.forwarding = False  # the video is on the screen: its clicks go to YouTube's page
@@ -1034,8 +1096,10 @@ class _VideoView(QWidget):
             self.sign.setVisible(shown)
             self.update()  # the line moves up for its button
         self.time.setText(f"{fmt_time(snap.time)} / {fmt_time(snap.duration)}" if snap.duration else "")
-        if message != self.message:
+        waiting = bool(message) and snap.status in ("starting", "idle")  # the other lines say why it can't play
+        if message != self.message or waiting != self.wait_clock.waiting:
             self.message = message
+            self.wait_clock.set_waiting(waiting)
             self.update()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -1062,13 +1126,10 @@ class _VideoView(QWidget):
         path.addRoundedRect(r, 10, 10)
         p.fillPath(path, QColor("#000000"))
         if self.message:
-            p.setPen(QColor(TEXT_2))
             f = p.font()
             f.setPointSizeF(10)
-            p.setFont(f)
             lift = BTN + 14 if not self.sign.isHidden() else 0  # the line sits above its button
-            p.drawText(r.adjusted(16, 0, -16, -lift), int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
-                       self.message)
+            self.wait_clock.paint(p, r.adjusted(16, 0, -16, -lift), self.message, f)
         p.end()
 
 
@@ -1175,8 +1236,9 @@ class GamePane(QWidget):
         self.caps = _label(size=10, weight=700, color=TEXT_3)
         self._caps_text = ""
         self.title = _label(size=13, weight=600)
-        self.number = QLabel()
+        self.number = PlainLabel()
         self.number.setTextFormat(Qt.TextFormat.RichText)
+        themes.styled(self.number, lambda: f"color: {tokens.ACCENT};")   # the layer's number: the theme's colour, now
         self.btn_prev = PaneButton("chevron_left", BTN)
         self.btn_next = PaneButton("chevron_right", BTN)
         self.btn_pin = _PinButton()
@@ -1447,7 +1509,7 @@ class GamePane(QWidget):
             self.guide_view.set_build(build, self.lang, self.guide_plan)
             self._show_guide_layer(animate=False)
             self._open(animate=True)
-            self.coach.show("pane_step", self.guide_view, self.lang)
+            self.coach.show("pane_step", self.guide_view, self.lang, glass=True)
             if spoken:
                 self.pulse()
             self._emit_state()
@@ -1507,7 +1569,7 @@ class GamePane(QWidget):
             image = None
         coming = b.get("front", True) is not False and gid not in self._gallery_missing
         self.gallery_view.set_build(str(b.get("name") or gid), image, ui(L, "pane_gallery_loading") if coming else
-                                    ui(L, "pane_gallery_nopic"), ui(L, "pane_gallery_hint"))
+                                    ui(L, "pane_gallery_nopic"), ui(L, "pane_gallery_hint"), coming)
         self._set_caps(ui(L, "pane_gallery_caps") + " · " + ui(L, "pane_of", n=self.gallery_index + 1, m=len(self.gallery)))
         _elide(self.title, ui(L, "pane_gallery_title"))
         self.number.setText("")
@@ -1571,8 +1633,8 @@ class GamePane(QWidget):
         self.guide_view.set_layer(n, materials, hint, animate and self.is_open, shot, waiting)
         self._set_caps(ui(L, "guide_caps"))
         _elide(self.title, self.guide_name)
-        self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:22px; font-weight:600;"
-                            f" color:{ACCENT}'>{n}</span>"
+        self.number.setText(f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:22px; font-weight:600;'>"
+                            f"{n}</span>"
                             f"<span style='font-family:\"{HEADING_FAMILY}\"; font-size:12px; color:{TEXT_2}'> / {total}</span>")
         self.number.setToolTip(ui(L, "pane_layer_short", n=n, m=total))
         self.btn_prev.setVisible(True)
@@ -1680,7 +1742,7 @@ class GamePane(QWidget):
                 token = self._linger = object()
                 QTimer.singleShot(int(linger * 1000), lambda: self._linger_end(token))
             else:
-                self.coach.show("pane_open", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4)
+                self.coach.show("pane_open", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4, glass=True)
         elif action == "index":
             if not self.items:
                 return
@@ -2101,7 +2163,7 @@ class GamePane(QWidget):
         else:
             self.pinned = item
             pane_store.save_pin(self.store_dir, item)
-            self.coach.show("pane_pin", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4)
+            self.coach.show("pane_pin", self.image_view, self.lang, inset=_ImageView.CREDIT_H + 4, glass=True)
         self._show_image(mirror=False)
         if emit:
             self._emit_state()
@@ -2250,6 +2312,9 @@ class GamePane(QWidget):
         if self.kind == "video":  # the video's shape + controls: the height follows the width
             size = video_pane_size(self._video_width(), self._video_ratio(), screen.size())
             w, h = size.width(), size.height()
+        elif self.kind in ("guide", "gallery"):  # words to read: a size dragged small for a picture is not theirs
+            size = with_floor(self._pane_size, screen.size())
+            w, h = size.width(), size.height()
         slot = self._slot_centre(w, self.side)
         top_left = anchor - slot
         x = max(screen.left() + MARGIN, min(top_left.x(), screen.right() - w - MARGIN))
@@ -2330,6 +2395,9 @@ class GamePane(QWidget):
         # "where it was" (a build closed, then a video closed: the orb brought the build back)
         self._last_closed = None
         if self.is_open:
+            pane = self.pane_rect().size().toSize()
+            if self.kind in ("guide", "gallery") and with_floor(pane, self._screen_rect().size()) != pane:
+                self._place_window()  # a picture's small window, now with a build in it
             self._place_content()
             return
         if self.phase == "closing":
@@ -2487,11 +2555,15 @@ class GamePane(QWidget):
             x = geo.left() if self.side == "left" else geo.right() + 1 - (size.width() + 2 * MARGIN)
             self.setGeometry(QRect(QPoint(x, geo.top()), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
             return
+        def fit(w: int, h: int) -> QSize:
+            size = clamp_pane_size(w, h, screen)
+            return with_floor(size, screen) if self.kind in ("guide", "gallery") else size
+
         if self.side == "left":  # the grip is bottom-right: the top-left corner stays
-            size = clamp_pane_size(w0 + delta.x(), h0 + delta.y(), screen)
+            size = fit(w0 + delta.x(), h0 + delta.y())
             self.setGeometry(QRect(geo.topLeft(), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
         else:  # the grip is bottom-left: the top-right corner stays
-            size = clamp_pane_size(w0 - delta.x(), h0 + delta.y(), screen)
+            size = fit(w0 - delta.x(), h0 + delta.y())
             x = geo.right() + 1 - (size.width() + 2 * MARGIN)
             self.setGeometry(QRect(QPoint(x, geo.top()), QSize(size.width() + 2 * MARGIN, size.height() + 2 * MARGIN)))
         self._pane_size = size

@@ -22,10 +22,11 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 
+from client.gui import motion
 from client.gui.orb import ACCENT
 
-BLINK_EVERY = 4.6   # seconds between blinks
-BLINK_LEN = 0.14    # seconds the lids stay shut
+BLINK_EVERY = motion.EYES_BLINK_EVERY   # seconds between blinks
+BLINK_LEN = motion.EYES_BLINK           # seconds the lids stay shut
 IDLE_ALPHA = 0.6
 
 
@@ -84,7 +85,7 @@ def draw_eyes(painter: QPainter, center: QPointF, box: float, state: str, t: flo
     w, h, dx, dy = 0.17 * s, 0.36 * s, 0.0, 0.0
     squint = 1.0
     if state == "ouvindo":
-        pulse = 0.0 if calm else 0.03 * math.sin(2 * math.pi * t / 1.6)
+        pulse = 0.0 if calm else 0.03 * math.sin(2 * math.pi * t / motion.EYES_PULSE)
         w, h, dy = 0.19 * s, (0.42 + pulse) * s, -0.03 * s
     elif state in ("pensando", "pesquisando"):
         side = 1 if state == "pensando" else -1

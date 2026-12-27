@@ -12,13 +12,9 @@ redstone / glowstone / gunpowder / dragon's breath do to this potion). The
 strip is built from that and nothing else - no text of its own beyond the
 "=" and the "+".
 
-Two homes for the same widget:
-- `RecipeOverlay` on the Ombri window (client/gui/main_window.py): over the
-  key tiles under the usage card (no button lives there), at most 360 px
-  wide, the Build pane's glass; it fades in, stays SHOW_MS (~12 s) and fades
-  out - with reduced motion it simply appears and goes. Never over the game.
-- the Chat view, inside the answer's panel, where it stays (the recipe is
-  part of the answer).
+One home: the Chat view, inside the answer's panel, where it stays (the recipe is part of the
+answer). Until 2026-12-24 a second one, `RecipeOverlay`, showed it on the old window; it went with
+that window. `max_h` is what it used to fit a short row; nothing passes it now.
 
 Icons are the owner's own screenshots served by GET /v1/brewing/icons/{id}.png
 (main.py fetches and caches them, client/brewing_icons.py, and hands them
@@ -29,22 +25,18 @@ in the potion's colour, not an icon.
 """
 from __future__ import annotations
 
-import time
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
-
-from client.gui import motion
+from client.gui.plain import PlainLabel, plain_tip
 from client.gui.build_pane import GLASS, _alpha, paint_glass
+from client.gui.fonts import BODY_FAMILY
 from client.gui.widgets import TEXT, TEXT_2, TEXT_3, _label
 
 STRIP_MAX_W = 360     # the owner's cap: the smallest possible visual
 ICON_PX = 36          # a step's icon (32-40 px in the brief)
 MOD_ICON_PX = 18      # a modifier's icon on the second line
-SHOW_MS = 12_000      # the overlay stays this long, then fades
-FADE_IN_MS = 220
-FADE_OUT_MS = 600
 RADIUS = 14
 CHIP_MAX_W = 96       # a text chip (missing icon) is elided past this
 
@@ -136,7 +128,7 @@ class _Step(QWidget):
         self.px = px
         self.chip_max = chip_max  # the chip's text is elided past this (hover names it whole)
         self.pm: QPixmap | None = None
-        self.setToolTip(label)
+        self.setToolTip(plain_tip(label))
         self._chip_w = 0
         self._apply(icon_pixmap(icon_id))
 
@@ -145,7 +137,7 @@ class _Step(QWidget):
         if pm is not None:
             self.setFixedSize(self.px, self.px)
         else:
-            font = self.font()
+            font = QFont(BODY_FAMILY)   # its own would be Windows'
             font.setPixelSize(11)
             text_w = min(self.chip_max, QFontMetrics(font).horizontalAdvance(self.label_text) + 2)
             self._chip_w = max(28, text_w + 14)
@@ -180,7 +172,7 @@ class _Step(QWidget):
             p.setBrush(_alpha("#FFFFFF", 0.06))
             p.drawRoundedRect(rect, 9, 9)
             p.setPen(QColor(TEXT_2))
-            font = self.font()
+            font = QFont(BODY_FAMILY)
             font.setPixelSize(11)
             p.setFont(font)
             fm = QFontMetrics(font)
@@ -189,7 +181,7 @@ class _Step(QWidget):
         p.end()
 
 
-class _Arrow(QLabel):
+class _Arrow(PlainLabel):
     def __init__(self, text: str = "›") -> None:
         super().__init__(text)
         self.setStyleSheet(f"font-size: 15px; color: {TEXT_3}; background: transparent;")
@@ -235,7 +227,7 @@ class RecipeStrip(QWidget):
                (28, True, 72, False, False), (28, True, 56, False, False), (28, True, 56, True, False),
                (28, True, 72, True, True), (28, True, 56, True, True), (28, True, 44, True, True),
                (28, True, 34, True, True))
-    # With a height limit too (`max_h`: the overlay, whose layer is the key tiles' row
+    # With a height limit too (`max_h`: a short row, as the old window's overlay was, the key tiles' row
     # +-8 px and clips its child): every extra line costs ~22 px, so narrower chips with
     # the modifiers kept on one line come before any split (2026-11-26, Arena: with no
     # icons yet the overlay strips were 116-147 px tall in an 89 px layer, the last
@@ -281,16 +273,16 @@ class RecipeStrip(QWidget):
         self.mod_steps = []
 
     def _small(self, text: str, color: str = TEXT_2, tip: str = "") -> QLabel:
-        lab = QLabel(text)
+        lab = PlainLabel(text)
         lab.setStyleSheet(f"font-size: 12px; color: {color}; background: transparent;")
         if tip:
-            lab.setToolTip(tip)
+            lab.setToolTip(plain_tip(tip))
         return lab
 
     def _result_widgets(self) -> list[QWidget]:
         r = self.card["result"]
         self.name = _label(r["short"], size=13, weight=600, color=TEXT)
-        self.name.setToolTip(r["name"])
+        self.name.setToolTip(plain_tip(r["name"]))
         self.name.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT}; background: transparent;")
         out: list[QWidget] = [_Arrow("="), _Dot(r["color"]), self.name]
         self.dur = self._small(r["duration"]) if r["duration"] else None
@@ -364,7 +356,7 @@ class RecipeStrip(QWidget):
                 mrow.addSpacing(8)
             mrow.addStretch(1)
             self._col.addLayout(mrow)
-        self.setToolTip(card["caption"])
+        self.setToolTip(plain_tip(card["caption"]))
         if self.isVisible():
             # Qt shows a visible widget's new layout children on the next event-loop
             # pass only; measured before that they count for nothing. Show them now.
@@ -377,8 +369,7 @@ class RecipeStrip(QWidget):
         shortest layout that fits the width."""
         layouts = self.SHORT_LAYOUTS if self.max_h else self.LAYOUTS
         # With a height limit and nothing that fits it (all icons still text chips, a long
-        # chain), the overlay leaves the modifiers out rather than be clipped: the chat's
-        # strip keeps them, and `recipe_in_chat` says the recipe stays there.
+        # chain), the modifiers are left out rather than clipped.
         fallback = None  # (height, mods shown, layout): the shortest that fits the width
         for mods_shown in ((True, False) if self.max_h else (True,)):
             self.mods_shown = mods_shown
@@ -431,108 +422,3 @@ class RecipeStrip(QWidget):
         path.addRoundedRect(QRectF(self.rect()).adjusted(3, 3, -3, -3), RADIUS, RADIUS)
         paint_glass(p, path, 0.55, QColor(GLASS), 1.0, 70.0)
         p.end()
-
-
-# ---------------------------------------------------------------------- the overlay
-class RecipeOverlay(QWidget):
-    """The strip's place on the Ombri window: a transparent layer the size
-    of the key tiles' row, the strip centred in it. `show_recipe` replaces
-    whatever was showing and restarts the clock; after SHOW_MS the strip
-    fades and the layer hides. Mouse events pass through - nothing under it
-    is clickable anyway, but a stray click must never be swallowed."""
-
-    changed = Signal()  # shown or gone: the window re-reads `active`
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
-        self.strip: RecipeStrip | None = None
-        self.card: dict | None = None
-        self.shown_at = 0.0
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self.dismiss)
-        self._fade = None
-        self._effect: QGraphicsOpacityEffect | None = None
-        self.hide()
-
-    @property
-    def active(self) -> bool:
-        return self.strip is not None
-
-    def show_recipe(self, card: dict, show_ms: int = SHOW_MS) -> None:
-        self._drop()
-        self.card = card
-        # the layer clips its child: the strip is told how tall it may be (None before any geometry)
-        self.strip = RecipeStrip(card, glass=True, max_h=self.height() if self.height() > 40 else None)
-        self.strip.setParent(self)
-        self._place()
-        self.strip.show()
-        self.shown_at = time.monotonic()
-        self.show()
-        self.raise_()
-        if motion.enabled():
-            self._effect = QGraphicsOpacityEffect(self.strip)
-            self._effect.setOpacity(0.0)
-            self.strip.setGraphicsEffect(self._effect)
-            self._fade = motion.tween(self, 0.0, 1.0, FADE_IN_MS, self._set_opacity, self._clear_effect)
-        self._timer.start(max(0, int(show_ms)))
-        self.changed.emit()
-
-    def dismiss(self) -> None:
-        """The clock ran out (or the view changed for good): fade and hide."""
-        if self.strip is None:
-            return
-        self._timer.stop()
-        strip = self.strip
-        if motion.enabled() and self.isVisible():
-            self._effect = QGraphicsOpacityEffect(strip)
-            strip.setGraphicsEffect(self._effect)
-            self._fade = motion.tween(self, 1.0, 0.0, FADE_OUT_MS, self._set_opacity, self._drop)
-        else:
-            self._drop()
-
-    def refresh_icons(self) -> None:
-        if self.strip is not None and self.strip.refresh_icons():
-            self._place()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        if self.strip is not None and self.height() > 40 and self.strip.max_h != self.height():
-            self.strip.max_h = self.height()  # a new layer height: the strip picks its layout again
-            self.strip._fit()
-        self._place()
-        super().resizeEvent(event)
-
-    # ------------------------------------------------------------ internals
-    def _place(self) -> None:
-        if self.strip is None:
-            return
-        self.strip.move((self.width() - self.strip.width()) // 2, (self.height() - self.strip.height()) // 2)
-
-    def _set_opacity(self, v: float) -> None:
-        if self._effect is not None and self.strip is not None and self.strip.graphicsEffect() is self._effect:
-            self._effect.setOpacity(float(v))
-
-    def _clear_effect(self) -> None:
-        if self.strip is not None and self._effect is not None and self.strip.graphicsEffect() is self._effect:
-            self.strip.setGraphicsEffect(None)
-        self._effect = None
-
-    def _drop(self) -> None:
-        self._timer.stop()
-        if self._fade is not None:
-            try:
-                self._fade.stop()
-            except RuntimeError:
-                pass
-            self._fade = None
-        self._effect = None
-        if self.strip is not None:
-            self.strip.hide()
-            self.strip.setParent(None)
-            self.strip.deleteLater()
-            self.strip = None
-        self.card = None
-        self.hide()
-        self.changed.emit()

@@ -52,6 +52,9 @@ FILES = {
     "collapse": "minimize-2",
 }
 
+# Kinds that draw themselves in: their first frame is empty. At rest (frame 0) they are their last one.
+_DRAWN_IN = {"check"}
+
 # The drawings sit on a 24-unit grid centred in a 32-unit canvas; this square
 # is what fills the icon, so a stroke of 2 matches line_icon's 1.4 on 16.
 _VIEW = QRectF(4, 4, 24, 24)
@@ -396,11 +399,13 @@ def frames(kind: str) -> float:
 
 
 def render(kind: str, color: str, size: int, frame: float = 0.0, ratio: float = 2.0) -> QPixmap | None:
-    """`kind` at `frame` as a `size` x `size` pixmap in `color`, or None when
-    there is no animation for it."""
+    """`kind` at `frame` (a frame's number, not a share of the whole) as a `size` x `size`
+    pixmap in `color`, or None when there is no animation for it."""
     data = load(kind)
     if data is None:
         return None
+    if not frame and kind in _DRAWN_IN:
+        frame = frames(kind) - 1
     pm = QPixmap(round(size * ratio), round(size * ratio))
     pm.setDevicePixelRatio(ratio)
     pm.fill(Qt.GlobalColor.transparent)

@@ -17,12 +17,13 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 
+from client.gui import motion, tokens
 from client.gui.orb import state_color
 
-BACKGROUND = "#111318"   # the main window's; the picture is opaque, so it has to match
+BACKGROUND = tokens.BG   # the main window's; the picture is opaque, so it has to match
 
 MAX_RIPPLES = 8
-START, SPEED, LIFE = 0.05, 0.62, 1.5   # in half-widths of the widget, and seconds
+START, SPEED, LIFE = 0.05, 0.62, motion.VOICE_RIPPLE   # in half-widths of the widget, and seconds
 BEND = 1.0
 MAX_DPR = 1.5   # finer costs far more (eval/speaking_designs_harness.py) and these rings are soft
 

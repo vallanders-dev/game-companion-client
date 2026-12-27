@@ -202,6 +202,15 @@ def existing(folder: Path, api=http_json) -> dict[str, dict]:
     return out
 
 
+def projects_of(hashes, api=None) -> dict[str, str]:
+    """{sha512: Modrinth project id} for the files Modrinth knows (POST /version_files); a file it does not know is
+    absent. Raises when Modrinth gives no usable answer: the caller decides, and never installs on a guess."""
+    found = (api or http_json)(API + "/version_files", {"hashes": list(hashes), "algorithm": "sha512"})
+    if not isinstance(found, dict):
+        raise ValueError("Modrinth reply")
+    return {str(h).lower(): str(v.get("project_id") or "") for h, v in found.items() if isinstance(v, dict)}
+
+
 class InstalledIndex:
     """What is installed, for `turn_start.mods.installed` (owner, 2026-12-04: "install Sodium"
     a second time must hear "it's already installed", not plan it again). The Modrinth

@@ -19,26 +19,30 @@ counter counts down. The frame timer stops once everything has settled
 """
 from __future__ import annotations
 
-import math
+import html
 import random
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
-from client.gui import motion
+from client.gui.plain import PlainLabel
+from client.gui import motion, progress, tokens
 from client.gui.ui_texts import ui
 from client.gui.widgets import TEXT, TEXT_2, TEXT_3, _label, set_chevron
 
-PITCH, DOT, BAR_H = 4.2, 1.1, 64
+PITCH, DOT = progress.PITCH, progress.DOT   # the dots are the shared bar's (client/gui/progress.py)
+BAR_H, FRAME_R, FILL_R = progress.SIZES["large"]
 CARD_FILL = "#141519"
-HAIR = QColor(255, 255, 255, 18)
+HAIR = QColor(255, 255, 255, tokens.HAIR_ALPHA)
 COLORS = ("#FF6B4A", "#5B7CFF", "#E25DD0", "#3FC6A8", "#F5B841")
-OTHERS = "#8A919E"
+OTHERS = tokens.TEXT_3
 DIM = 0.28
-COUNT_MS = 900
-EASE = 0.16
+COUNT_MS = motion.REPORT_COUNT
+FRAME = 0.016          # the frame the numbers below were chosen at, in seconds
+EASE = 0.16            # of the way left, each FRAME
+RISE_DRAG = 0.985      # a particle slows as it rises, each 1/60 s
 
 
 def fmt_minutes(m: float) -> str:
@@ -50,26 +54,6 @@ def fmt_minutes(m: float) -> str:
     return f"{h} h {rest:02d}" if rest else f"{h} h"
 
 
-def _dot_field(p: QPainter, r: QRectF, color: QColor, alpha: float = 1.0, twinkle: float | None = None) -> None:
-    """Dots on a PITCH grid filling `r` (clipped by the caller)."""
-    y = r.top() + PITCH / 2
-    row = 0
-    while y < r.bottom():
-        x = r.left() + PITCH / 2
-        col = 0
-        while x < r.right():
-            c = QColor(color)
-            a = alpha
-            if twinkle is not None:  # a slow shimmer: each dot's own phase
-                a *= 0.55 + 0.45 * (0.5 + 0.5 * math.sin(twinkle * 1.3 + (row * 7 + col * 13) % 29))
-            c.setAlphaF(max(0.0, min(1.0, c.alphaF() * a)))
-            p.fillRect(QRectF(x - DOT / 2, y - DOT / 2, DOT, DOT), c)
-            x += PITCH
-            col += 1
-        y += PITCH
-        row += 1
-
-
 class _Particle:
     __slots__ = ("x", "y", "vx", "vy", "life", "age", "color")
 
@@ -77,14 +61,15 @@ class _Particle:
         self.x, self.y, self.color = x, y, color
         self.vx = random.uniform(-0.25, 0.25)
         self.vy = random.uniform(-1.1, -0.35)
-        self.life = random.uniform(0.6, 1.2) * 60  # frames
+        self.life = random.uniform(*motion.REPORT_PARTICLE) * 60  # frames
         self.age = 0.0
 
-    def step(self) -> bool:
-        self.age += 1
-        self.x += self.vx
-        self.y += self.vy
-        self.vy *= 0.985
+    def step(self, dt: float) -> bool:
+        n = dt * 60   # by the clock, not by the frame: the same rise on a slow PC
+        self.age += n
+        self.x += self.vx * n
+        self.y += self.vy * (1 - RISE_DRAG ** n) / (1 - RISE_DRAG)
+        self.vy *= RISE_DRAG ** n
         return self.age < self.life
 
     def paint(self, p: QPainter) -> None:
@@ -138,48 +123,25 @@ class ReportBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         frame = QPainterPath()
-        frame.addRoundedRect(r, 8, 8)
+        frame.addRoundedRect(r, FRAME_R, FRAME_R)
         p.save()
         p.setClipPath(frame)
-        _dot_field(p, r, QColor(255, 255, 255, 30))          # the empty part: what's left to the peak
+        progress.paint_empty(p, r)                           # the empty part: what's left to the peak
         t = rep.twinkle_t()
         for i, seg in enumerate(self.seg_rects()):
             g = rep.games[i]
             if seg.width() < 0.5:
                 continue
             dim = rep.hover >= 0 and rep.hover != i
-            a = DIM if dim else 1.0
             inner = seg.adjusted(1, 1, -1, -1)
             if inner.width() < 1:
                 continue
-            col = QColor(g["color"])
-            clip = QPainterPath()
-            clip.addRoundedRect(inner, 6, 6)
-            p.save()
-            p.setClipPath(clip)
-            p.fillRect(inner, QColor(15, 16, 20))           # the empty dots stop at the segment
-            tint = QColor(col)
-            tint.setAlphaF(0.10 * a)
-            p.fillRect(inner, tint)
-            _dot_field(p, inner, col, alpha=a, twinkle=t)
-            p.restore()
-            if not dim:  # the glow: a wider stroke at 25 % (Qt has no shadowBlur)
-                glow = QColor(col)
-                glow.setAlphaF(0.25)
-                p.setPen(QPen(glow, 3.2))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(inner, 6, 6)
-            edge = QColor(col)
-            edge.setAlphaF(0.85 * a)
-            p.setPen(QPen(edge, 1.2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(inner, 6, 6)
+            # the look (base, tint, dots, glow, edge) is the shared bar's; a dimmed game has no glow
+            progress.paint_fill(p, inner, QColor(g["color"]), FILL_R, alpha=DIM if dim else 1.0, twinkle=t, glow=not dim)
         for pt in rep.parts:
             pt.paint(p)
         p.restore()
-        p.setPen(QPen(HAIR, 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(r, 8, 8)
+        progress.paint_hairline(p, r, FRAME_R)
         p.end()
 
 
@@ -265,7 +227,7 @@ class PlayReport(QWidget):
         self._count_from = 0.0
         self._count_to = 0.0
         self._count_t0 = 0.0
-        self._t0 = time.monotonic()
+        self._t0 = self._last = time.monotonic()
         self.clock = QTimer(self)
         self.clock.setTimerType(Qt.TimerType.PreciseTimer)
         self.clock.setInterval(16)
@@ -316,7 +278,7 @@ class PlayReport(QWidget):
         f.setSpacing(8)
         self.foot_swatch = _Swatch(COLORS[0])
         f.addWidget(self.foot_swatch)
-        self.foot_text = QLabel()
+        self.foot_text = PlainLabel()
         self.foot_text.setTextFormat(Qt.TextFormat.RichText)
         self.foot_text.setWordWrap(True)
         self.foot_text.setStyleSheet(f"font-size: 12px; color: {TEXT_2};")
@@ -386,6 +348,7 @@ class PlayReport(QWidget):
         self.shown_minutes = start if motion.enabled() else end
 
     def _kick(self) -> None:
+        self._last = time.monotonic()   # what moves starts from now, not from the last twinkle
         if motion.enabled():
             if not self.clock.isActive():
                 self.clock.start()
@@ -401,12 +364,17 @@ class PlayReport(QWidget):
                 and all(abs(w - self._target(i)) < 0.5 for i, w in enumerate(self.widths)))
 
     def _tick(self) -> None:
+        """One frame. How far things moved is read on the clock: a PC that draws fewer frames shows
+        bigger steps, never a slower report (2026-12-25: at 35 frames a second the bars took twice as long)."""
+        now = time.monotonic()
+        dt, self._last = max(0.0, now - self._last), now
+        way = 1 - (1 - EASE) ** (dt / FRAME)
         for i in range(len(self.widths)):
-            self.widths[i] += (self._target(i) - self.widths[i]) * EASE
-        k = min(1.0, (time.monotonic() - self._count_t0) * 1000.0 / COUNT_MS)
+            self.widths[i] += (self._target(i) - self.widths[i]) * way
+        k = min(1.0, (now - self._count_t0) * 1000.0 / COUNT_MS)
         k = 1 - (1 - k) ** 3
         self.shown_minutes = self._count_from + (self._count_to - self._count_from) * k
-        self.parts = [pt for pt in self.parts if pt.step()]
+        self.parts = [pt for pt in self.parts if pt.step(dt)]
         if self.hover < 0:
             self.big.setText(fmt_minutes(self.shown_minutes))
         if self.settled() and (motion.quiet(self) or not self.isVisible()):
@@ -455,14 +423,9 @@ class PlayReport(QWidget):
         seg = self.bar.seg_rects()[i] if i < len(self.bar.seg_rects()) else QRectF()
         if motion.enabled() and seg.width() > 1:
             col = QColor(g["color"])
-            y = seg.top() + PITCH / 2
-            while y < seg.bottom():
-                x = seg.left() + PITCH / 2
-                while x < seg.right():
-                    if random.random() < 0.55:
-                        self.parts.append(_Particle(x, y, col))
-                    x += PITCH
-                y += PITCH
+            for x, y in progress.dot_points(seg):   # where the bar draws this game's dots
+                if random.random() < 0.55:
+                    self.parts.append(_Particle(x, y, col))
         g["hidden"] = True
         self.hover = -1
         self._count(float(before), float(self.total()))
@@ -519,7 +482,7 @@ class PlayReport(QWidget):
             share = round(100 * g["minutes"] / max(1, self.total()))
             self.foot_swatch.color = g["color"]
             self.foot_swatch.update()
-            self.foot_text.setText(ui(L, "report_took", game=f"<b style='color:{TEXT}'>{g['name']}</b>",
+            self.foot_text.setText(ui(L, "report_took", game=f"<b style='color:{TEXT}'>{html.escape(str(g['name']))}</b>",
                                       time=fmt_minutes(g["minutes"]), pct=share))
             self.hide_btn.setText(ui(L, "report_hide", game=g["name"]))
 

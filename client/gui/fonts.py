@@ -1,5 +1,14 @@
 """gui/fonts.py — the bundled app font, loaded via QFontDatabase.
 
+PROPOSED 2026-12-25 (Harry, on a picture of the real window in four fonts; it goes back on the owner's choice
+of 2026-11-23 below, so the PR asks them): the whole app is Inter, and the chat's text is 15 px (it was 14).
+Why: over a theme's glass panel Istok Web's thin, widely spaced letters were the hardest of the four to read;
+Inter has a fuller stroke, a tall x-height and four real weights (Istok Web has no semibold: 600 drew as Bold).
+OFL, gui/assets/fonts/Inter/OFL.txt, from rsms/inter. The four files are static instances (opsz 14) of
+InterVariable.ttf subset to Latin, made once by tools/make_inter_font.py (needs fonttools, not a dependency
+of the app); a character outside the subset is drawn by the system's font. No italic file: Qt slants it.
+Going back is one line: HEADING_FAMILY / BODY_FAMILY = "Istok Web" (still bundled).
+
 Since 2026-11-23 the whole app is Istok Web (owner: "a better font family across
 the app", a free Frutiger-style humanist sans; OFL, gui/assets/fonts/IstokWeb/
 OFL.txt, from google/fonts). It ships Regular and Bold only (+ italics): a
@@ -32,6 +41,10 @@ from PySide6.QtGui import QFont, QFontDatabase
 _FONT_DIR = Path(__file__).parent / "assets" / "fonts"
 
 FONT_FILES = [
+    _FONT_DIR / "Inter" / "Inter-Regular.ttf",
+    _FONT_DIR / "Inter" / "Inter-Medium.ttf",
+    _FONT_DIR / "Inter" / "Inter-SemiBold.ttf",
+    _FONT_DIR / "Inter" / "Inter-Bold.ttf",
     _FONT_DIR / "IstokWeb" / "IstokWeb-Regular.ttf",
     _FONT_DIR / "IstokWeb" / "IstokWeb-Bold.ttf",
     _FONT_DIR / "IstokWeb" / "IstokWeb-Italic.ttf",
@@ -44,8 +57,9 @@ FONT_FILES = [
     _FONT_DIR / "NotoSans" / "NotoSans-Bold.ttf",
 ]
 
-HEADING_FAMILY = "Istok Web"  # was "Chakra Petch" up to 0.1.24
-BODY_FAMILY = "Istok Web"  # was "Noto Sans" up to 0.1.24
+HEADING_FAMILY = "Inter"  # "Istok Web" from 2026-11-23, "Chakra Petch" up to 0.1.24
+BODY_FAMILY = "Inter"  # "Istok Web" from 2026-11-23, "Noto Sans" up to 0.1.24
+CHAT_PX = 15   # the conversation's text: questions and answers (14 until 2026-12-25)
 FALLBACK_FAMILY = "Segoe UI"
 
 _loaded = False

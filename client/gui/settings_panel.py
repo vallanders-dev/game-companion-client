@@ -35,13 +35,14 @@ each time the view opens (`reload()`).
 """
 from __future__ import annotations
 
+import html
 import threading
 import time
 
-from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QAbstractButton, QCheckBox, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLineEdit, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -50,29 +51,28 @@ from client.config import (
     _read_user_settings, load_client_settings, load_duck_settings, load_follow_up_seconds, load_saved_token,
     load_saved_voice, load_show_in_recordings, load_spotify_connected, load_voice_commands, save_user_settings,
 )
-from client.gui import motion
+from client.gui.plain import PlainLabel, plain_tip
+from client.gui import motion, themes, tokens
 from client.gui.connections_panel import MoreButton, ServiceBody, ServiceIcon, YouTubeBody
 from client.gui.fonts import BODY_FAMILY
 from client.gui.own_keys_panel import AdvancedSection
+from client.gui.progress import DotBar
 from client.gui.settings_save import clean_token, submit
 from client.gui.theme import DARK_THEME as T
 from client.gui.token_dialog import UI as FORM_UI
 from client.gui.ui_texts import ui
+from client.gui.working import WorkingLine
 from client.updater import local_version
 from client.gui.widgets import (
-    ACCENT, CONTROL, CREAM, KEEP_BLUE, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon,
+    ALERT, CONTROL, CREAM, rgba as widgets_rgba, KEEP_BLUE, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon,
 )
 
 POLL_MS = 100
-ROW_H = 48
-OPEN_MS = 200
-HAIR = QColor(255, 255, 255, 18)
-CARD_FILL = "#16181E"
+OPEN_MS = motion.SETTING_ROW
+HAIR = QColor(255, 255, 255, tokens.HAIR_ALPHA)
+CARD_FILL = tokens.PANEL
 VOL_CARD = "#121316"
 DUCK_MIN, DUCK_MAX = 1, 8     # 10% .. 80%, steps of 10 (the old slider's range)
-BADGE_H = 26
-BADGE_RING = 3
-EDGE_MIN = 16                 # the badge never comes closer than this to the card's edge (owner, 2026-12-02)
 
 
 class CheckRow(QCheckBox):
@@ -103,19 +103,51 @@ class CheckRow(QCheckBox):
 
 
 # ---------------------------------------------------------------------- the game volume (§5)
+class VolumeWall(QWidget):
+    """The wall at the end of the volume's bar: the last 20%, which nobody can set. Not a bar of dots:
+    small bricks in the wall's colour (`tokens.WALL`) that close up towards the right, so it reads as a wall
+    and never as an empty part of the bar that could be filled (Harry, 2026-12-24)."""
+
+    BRICK = 4   # px, with a 1 px joint
+    RADIUS = 6  # the bar's own frame (progress.SIZES["card"])
+
+    def __init__(self, height: int) -> None:
+        super().__init__()
+        self.setFixedHeight(height)
+
+    @property
+    def color(self) -> str:
+        return tokens.WALL
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)   # for the rounded ends only: the bricks sit on whole pixels
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
+        p.setClipPath(clip)
+        s, cols = self.BRICK, max(1, self.width() // self.BRICK)
+        for iy in range(self.height() // s):
+            for ix in range(cols + 1):
+                k = ix / cols                       # 0 at the bar, 1 at the far end
+                solid = (ix + iy) % 2 == 0          # a brick of the checker; the others fill in towards the right
+                if not solid and k < 0.45:
+                    continue
+                c = QColor(self.color)
+                c.setAlphaF(0.30 + 0.65 * k if solid else 0.85 * (k - 0.45) / 0.55)
+                p.fillRect(QRectF(ix * s, iy * s, s - 1, s - 1), c)
+
+
 class VolumeScale(QWidget):
-    """Card A of painting.md §5: "Enquanto o Ombri fala / 50 %", "Último
-    ajuste", the 3 px orange line and the raised badge on it, "Mínimo 10% /
-    Máximo 80%". The same 1..8 contract as the old QSlider (`value()`,
-    `setValue()`, `valueChanged`), so settings_save is unchanged. Drag, click,
-    the wheel and Left/Right move it. The badge's centre stays between
-    pad + badge_w/2 and width - pad - badge_w/2, so the whole pill (ring and
-    glow too) keeps >= 16 px from the card's edges at 10 % and at 80 %."""
+    """The game's volume while Ombri talks. It is a progress bar, so it is the app's one dotted bar
+    (`progress.DotBar`) in the theme's colour, with the percentage beside it (Harry, 2026-12-24); the line and
+    badge it had of its own are gone. The same 1..8 contract as the old QSlider (`value()`, `setValue()`,
+    `valueChanged`), so settings_save is unchanged. A click or a drag on the bar, the wheel and Left/Right
+    set it. Dragged, the fill stays under the pointer (no easing, no steps) and settles on the nearest 10% when
+    let go. The game never goes over 80%: the bar ends there, full, against a wall, a second bar of a
+    contrasting colour that holds the last 20% for good (Harry, 2026-12-24)."""
 
     valueChanged = Signal(int)
-    PAD_X, PAD_Y = 16, 14
-    LINE_Y = 74          # the line's centre, from the card's top
-    H = 132
+    H = 32   # the target to click; the bar in it is the "card" size
 
     def __init__(self) -> None:
         super().__init__()
@@ -123,15 +155,27 @@ class VolumeScale(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._value = 3
-        self._badge_x: float | None = None
-        self._anim = None
-        self.texts = {"while": "", "last": "", "when": "", "min": "", "max": ""}
-        f = QFont(BODY_FAMILY)
-        f.setPixelSize(12)
-        f.setWeight(QFont.Weight.Bold)
-        self._badge_font = f
-        # the widest label ("80") sets the badge's width, so it never changes size
-        self.badge_w = 14 + 4 + QFontMetrics(f).horizontalAdvance("80") + 12 + 12
+        self.texts = {"last": "", "when": "", "min": "", "max": ""}
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(tokens.S3)
+        self._dragging = False
+        self.ring = False   # the keyboard's ring: only when Tab brought the focus, never after a click
+        both = QHBoxLayout()
+        both.setSpacing(3)
+        self.bar = DotBar("card")
+        self.wall = VolumeWall(self.bar.bar_h)    # the 20% nobody can set
+        for w, share in ((self.bar, DUCK_MAX), (self.wall, 10 - DUCK_MAX)):
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)   # the clicks are this widget's
+            w.setMinimumWidth(0)
+            both.addWidget(w, share)
+        row.addLayout(both, 1)
+        self.percent = _label("", size=13, weight=600, color=TEXT)
+        self.percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.percent.setFixedWidth(40)   # "80%" at 13 px, so the bar never changes length
+        self.percent.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row.addWidget(self.percent)
+        self._show()
 
     # -- the QSlider-like contract -------------------------------------------
     def value(self) -> int:
@@ -139,12 +183,11 @@ class VolumeScale(QWidget):
 
     def setValue(self, v: int) -> None:  # noqa: N802
         v = max(DUCK_MIN, min(DUCK_MAX, int(v)))
-        if v == self._value and self._badge_x is not None:
+        if v == self._value:
             return
         self._value = v
-        self._glide()
+        self._show()
         self.valueChanged.emit(v)
-        self.update()
 
     def minimum(self) -> int:
         return DUCK_MIN
@@ -153,164 +196,166 @@ class VolumeScale(QWidget):
         return DUCK_MAX
 
     def set_texts(self, **kw) -> None:
+        """The words the old card drew round its line: now what the bar says when pointed at."""
         self.texts.update(kw)
-        self.update()
+        t = self.texts
+        parts = [f"{t['last']}: {t['when']}"] if t["last"] and t["when"] else []
+        if t["min"] and t["max"]:
+            parts.append(f"{t['min']} {DUCK_MIN * 10}% · {t['max']} {DUCK_MAX * 10}%")
+        self.setToolTip(" · ".join(parts))
 
-    # -- geometry -------------------------------------------------------------
-    def half(self) -> float:
-        return self.badge_w / 2 + BADGE_RING
+    def _show(self) -> None:
+        if not self._dragging:   # dragged, the fill is the pointer's
+            self.bar.set_level(self._value / DUCK_MAX)
+        self.percent.setText(f"{self._value * 10}%")
 
-    def x_for(self, v: float) -> float:
-        """The badge's centre for value `v`: inset by half the badge (ring
-        included) plus the 16 px edge, never at the edge."""
-        left = EDGE_MIN + self.half()
-        right = self.width() - EDGE_MIN - self.half()
-        return left + (v - DUCK_MIN) / (DUCK_MAX - DUCK_MIN) * max(1.0, right - left)
+    def _along(self, x: float) -> float:
+        """Where a point `x` of this widget falls along the bar, 0..1 (1 = the wall, 80%)."""
+        return (x - self.bar.x()) / max(1.0, float(self.bar.width()))
 
     def value_at(self, x: float) -> int:
-        left = EDGE_MIN + self.half()
-        right = self.width() - EDGE_MIN - self.half()
-        k = (x - left) / max(1.0, right - left)
-        return max(DUCK_MIN, min(DUCK_MAX, round(DUCK_MIN + k * (DUCK_MAX - DUCK_MIN))))
+        return max(DUCK_MIN, min(DUCK_MAX, round(self._along(x) * DUCK_MAX)))
 
-    def badge_rect(self) -> QRectF:
-        """The pill itself (without its ring), where it is now."""
-        x = self._badge_x if self._badge_x is not None else self.x_for(self._value)
-        return QRectF(x - self.badge_w / 2, self.LINE_Y - BADGE_H / 2, self.badge_w, BADGE_H)
+    # -- input ------------------------------------------------------------------
+    def _follow(self, x: float) -> None:
+        self.bar.jump(max(DUCK_MIN / DUCK_MAX, min(1.0, self._along(x))))
+        self.setValue(self.value_at(x))
 
-    def _glide(self) -> None:
-        end = self.x_for(self._value)
-        if self._badge_x is None or not self.isVisible():
-            self._badge_x = end
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self._dragging = True
+            self._follow(event.position().x())
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._follow(event.position().x())
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._show()   # settles on the step
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self.hasFocus():
+            event.ignore()   # the wheel scrolls the page; it sets the volume only once the bar was picked
             return
+        self.setValue(self._value + (1 if event.angleDelta().y() > 0 else -1))
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Down):
+            self.setValue(self._value - 1)
+        elif event.key() in (Qt.Key.Key_Right, Qt.Key.Key_Up):
+            self.setValue(self._value + 1)
+        else:
+            super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        self.ring = event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self.ring = False
+        self.update()
+        super().focusOutEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self.ring:
+            return   # a click leaves no line round the bar (Harry, 2026-12-24: it looked poorly made)
+        p = QPainter(self)   # the keyboard's ring: where the arrows will act
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(TEXT_3), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r = QRectF(self.bar.geometry()).adjusted(0.5, -3.5, -0.5, 3.5)
+        p.drawRoundedRect(r, tokens.R_SM, tokens.R_SM)
+        p.end()
+
+
+class PickList(QComboBox):
+    """A list that sits on its row all the time. The wheel changes it only once it was picked (click or Tab):
+    over a list nobody picked, the wheel scrolls the page, it does not change the language."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # as wide as its longest name, but NOT with AdjustToContents: 20 ms after its names change, that one
+        # resizes the list to its whole width whatever room its row has, and a frame drawn before the layout
+        # puts it back shows it past the window's edge (2026-12-25). See `fit`.
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
+
+    def fit(self) -> None:
+        """Its names changed: the width it asks its row for is measured again (picking the policy anew is
+        what makes Qt forget the old width)."""
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class Switch(QAbstractButton):
+    """A row's ONE control when the setting is on or off (the references' rows). It shows and turns the row's
+    check box, which stays the value the panel reads, compares and saves: nothing about saving changes.
+    A 36 x 20 track in a 36 x 32 target, so the track ends where the row's buttons end. On, it takes the theme's
+    colour, the one the bars and the main button take (Harry, 2026-12-24)."""
+
+    def __init__(self, box: QCheckBox) -> None:
+        super().__init__()
+        self.box = box
+        self.ripple_shape = (0, None)   # fully round, like the track (motion.button_shape)
+        self.setCheckable(True)
+        self.setChecked(box.isChecked())
+        self._k = 1.0 if box.isChecked() else 0.0   # the knob: 0 off .. 1 on
+        self._anim = None
+        self.setFixedSize(36, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.toggled.connect(self._slide)
+        self.clicked.connect(lambda: box.setChecked(self.isChecked()))
+        box.toggled.connect(self.setChecked)
+
+    def _slide(self, on: bool) -> None:
+        def step(v: float) -> None:
+            self._k = float(v)
+            self.update()
         if self._anim is not None:
             try:
                 self._anim.stop()
             except RuntimeError:
                 pass
+        self._anim = motion.tween(self, self._k, 1.0 if on else 0.0, motion.SWITCH if self.isVisible() else 0, step)
 
-        def step(v: float) -> None:
-            self._badge_x = float(v)
-            self.update()
-        self._anim = motion.tween(self, self._badge_x, end, 240, step, curve=QEasingCurve.Type.OutBack)
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        self._badge_x = self.x_for(self._value)
-        super().resizeEvent(event)
-
-    # -- input ----------------------------------------------------------------
-    def mousePressEvent(self, e) -> None:  # noqa: N802
-        if self.isEnabled():
-            self.setFocus()
-            self.setValue(self.value_at(e.position().x()))
-
-    def mouseMoveEvent(self, e) -> None:  # noqa: N802
-        if self.isEnabled() and e.buttons() & Qt.MouseButton.LeftButton:
-            self.setValue(self.value_at(e.position().x()))
-
-    def wheelEvent(self, e) -> None:  # noqa: N802
-        if self.isEnabled():
-            self.setValue(self._value + (1 if e.angleDelta().y() > 0 else -1))
-            e.accept()
-
-    def keyPressEvent(self, e) -> None:  # noqa: N802
-        if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Down):
-            self.setValue(self._value - 1)
-        elif e.key() in (Qt.Key.Key_Right, Qt.Key.Key_Up):
-            self.setValue(self._value + 1)
-        else:
-            super().keyPressEvent(e)
-
-    def changeEvent(self, e) -> None:  # noqa: N802
+    def focusInEvent(self, event) -> None:  # noqa: N802
         self.update()
-        super().changeEvent(e)
+        super().focusInEvent(event)
 
-    # -- paint ----------------------------------------------------------------
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self.update()
+        super().focusOutEvent(event)
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        on = self.isEnabled()
-        card = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(HAIR, 1))
-        p.setBrush(QColor(VOL_CARD))
-        p.drawRoundedRect(card, 18, 18)
-        f = QFont(BODY_FAMILY)
-        f.setPixelSize(11)
-        p.setFont(f)
-        p.setPen(QColor(TEXT_3))
-        w = self.width()
-        p.drawText(QRectF(self.PAD_X, self.PAD_Y, w / 2, 14), Qt.AlignmentFlag.AlignLeft, self.texts["while"])
-        p.drawText(QRectF(w / 2, self.PAD_Y, w / 2 - self.PAD_X, 14), Qt.AlignmentFlag.AlignRight, self.texts["last"])
-        big = QFont(BODY_FAMILY)
-        big.setPixelSize(22)
-        p.setFont(big)
-        num = f"{self._value * 10}"
-        p.setPen(QColor(TEXT if on else TEXT_3))
-        nw = QFontMetrics(big).horizontalAdvance(num + " ")
-        p.drawText(QRectF(self.PAD_X, self.PAD_Y + 14, 120, 28), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, num)
-        p.setPen(QColor(ACCENT if on else TEXT_3))
-        p.drawText(QRectF(self.PAD_X + nw, self.PAD_Y + 14, 40, 28),
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "%")
-        sm = QFont(BODY_FAMILY)
-        sm.setPixelSize(12)
-        sm.setWeight(QFont.Weight.DemiBold)
-        p.setFont(sm)
-        p.setPen(QColor(TEXT_2))
-        p.drawText(QRectF(w / 2, self.PAD_Y + 16, w / 2 - self.PAD_X, 20),
-                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.texts["when"])
-        # the line, its end dots
-        y = self.LINE_Y
-        x0, x1 = EDGE_MIN, w - EDGE_MIN
-        grad = QLinearGradient(QPointF(x0, y), QPointF(x1, y))
-        if on:
-            grad.setColorAt(0.0, QColor(255, 107, 74, 38))
-            grad.setColorAt(0.55, QColor("#FF6B4A"))
-            grad.setColorAt(0.85, QColor("#FF7A4F"))
-            grad.setColorAt(1.0, QColor("#FFC9A8"))
-        else:
-            grad.setColorAt(0.0, QColor(CONTROL))
-            grad.setColorAt(1.0, QColor("#3A3F4B"))
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        k = max(0.0, min(1.0, self._k))
+        off, on = QColor(CONTROL), QColor(tokens.ACCENT)
+        track = QRectF(0, 6, 36, 20)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(grad)
-        p.drawRoundedRect(QRectF(x0, y - 1.5, x1 - x0, 3), 1.5, 1.5)
-        p.setBrush(QColor("#2A2E38"))
-        p.drawEllipse(QPointF(x0 + 2, y), 3, 3)
-        p.setBrush(QColor("#FFC9A8") if on else QColor("#3A3F4B"))
-        p.drawEllipse(QPointF(x1 - 2, y), 3, 3)
-        # the badge (hidden when off)
-        if on:
-            b = self.badge_rect()
-            ring = b.adjusted(-BADGE_RING, -BADGE_RING, BADGE_RING, BADGE_RING)
-            for i in range(1, 7):  # glow + shadow: widening rings, cheap
-                c = QColor(255, 107, 74, int(34 * (1 - i / 7) ** 2))
-                p.setPen(QPen(c, 1.6))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(ring.adjusted(-i, -i + 1, i, i + 1), ring.height() / 2 + i, ring.height() / 2 + i)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(VOL_CARD))
-            p.drawRoundedRect(ring, ring.height() / 2, ring.height() / 2)
-            g = QLinearGradient(b.topLeft(), b.bottomRight())
-            g.setColorAt(0, QColor("#FF8A5C"))
-            g.setColorAt(1, QColor("#FF5A3A"))
-            p.setBrush(g)
-            p.drawRoundedRect(b, b.height() / 2, b.height() / 2)
-            if self.hasFocus():
-                p.setPen(QPen(QColor(255, 255, 255, 150), 1.4))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(ring.adjusted(-1, -1, 1, 1), ring.height() / 2 + 1, ring.height() / 2 + 1)
-            p.drawPixmap(int(b.left() + 10), int(b.center().y() - 7), line_icon("speaker", "#FFFFFF", 14).pixmap(14, 14))
-            p.setFont(self._badge_font)
-            p.setPen(QColor("#FFFFFF"))
-            p.drawText(QRectF(b.left() + 28, b.top(), b.width() - 36, b.height()),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, num)
-        # the ends' words
-        p.setFont(f)
-        foot_y = self.H - self.PAD_Y - 14
-        p.setPen(QColor(TEXT_3))
-        p.drawText(QRectF(self.PAD_X, foot_y, w / 2, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   f"{self.texts['min']}  10%  ↓")
-        p.drawText(QRectF(w / 2, foot_y, w / 2 - self.PAD_X, 16),
-                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{self.texts['max']}  80%  ↑")
+        p.setBrush(QColor(*(round(a + (b - a) * k) for a, b in zip(off.getRgb()[:3], on.getRgb()[:3]))))
+        p.drawRoundedRect(track, 10, 10)
+        dim, lit = QColor(TEXT_2), QColor("#FFFFFF")
+        p.setBrush(QColor(*(round(a + (b - a) * k) for a, b in zip(dim.getRgb()[:3], lit.getRgb()[:3]))))
+        p.drawEllipse(QPointF(track.left() + 10 + 16 * k, track.center().y()), 7, 7)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(TEXT_2), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(track.adjusted(0.5, -2.5, -0.5, 2.5), 12.5, 12.5)
         p.end()
 
 
@@ -404,7 +449,7 @@ class DuckGrid(QWidget):
 
 # ---------------------------------------------------------------------- rows and cards (§4)
 class StatusDot(QWidget):
-    COLORS = {"on": OK_GREEN, "off": "#4A4F5B", "attention": ACCENT}
+    COLORS = {"on": OK_GREEN, "off": "#4A4F5B", "attention": ALERT}
 
     def __init__(self) -> None:
         super().__init__()
@@ -444,52 +489,71 @@ class _Chevron(QWidget):
 
 
 class SettingRow(QWidget):
-    """48 px: the status dot, the title, the value text, the chevron. A click
-    opens it in place (height 200 ms OutCubic, the chevron turns 90 degrees)
-    and shows `body`, the real control."""
+    """A setting, on the model of the references' rows (Harry, 2026-12-24): its title, one grey line that
+    explains (`sub`), and ONE control at the right, there at once: nothing to open first, no status dot, no
+    arrow. `body` goes under the row: always there (the volume's bar), or `folded` until the row's own button
+    opens it in place (the token's field, the own keys; the height 200 ms OutCubic)."""
 
     toggled = Signal(object, bool)   # (row, open)
+    MIN_H = 64
 
-    def __init__(self, body: QWidget) -> None:
+    def __init__(self, body: QWidget | None = None, control: QWidget | None = None, folded: bool = False) -> None:
         super().__init__()
         self.is_open = False
+        self.control = control
+        self.folded = bool(folded and body is not None)
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
         self.head = QWidget()
-        self.head.setFixedHeight(ROW_H)
-        self.head.setCursor(Qt.CursorShape.PointingHandCursor)
         h = QHBoxLayout(self.head)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(10)
+        h.setSpacing(tokens.S3)
         self._fill_head(h)
-        self.head.mouseReleaseEvent = lambda e: (  # type: ignore[method-assign]
-            self.toggled.emit(self, not self.is_open) if e.button() == Qt.MouseButton.LeftButton else None)
         col.addWidget(self.head)
         self.clip = QWidget()  # the body's window: its height animates 0 <-> the body's
         c = QVBoxLayout(self.clip)
         c.setContentsMargins(0, 0, 0, 14)
-        c.addWidget(body)
+        if body is not None:
+            c.addWidget(body)
         self.body = body
-        self.clip.setMaximumHeight(0)
+        if self.folded:
+            self.clip.setMaximumHeight(0)
+        if self.folded or body is None:
+            self.clip.hide()   # folded: nothing of it is on the page, for the eye or for Tab
         col.addWidget(self.clip)
         self._anim = None
 
     def _fill_head(self, h: QHBoxLayout) -> None:
-        self.dot = StatusDot()
-        h.addWidget(self.dot)
-        self.title = _label("", size=14, color=TEXT)
-        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        h.addWidget(self.title, 3)
-        self.value = _label("", size=13, color=TEXT_2)
-        self.value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        h.addWidget(self.value, 2)
-        self.chev = _Chevron()
-        h.addWidget(self.chev)
+        self.head.setMinimumHeight(self.MIN_H)
+        words = QVBoxLayout()
+        words.setContentsMargins(0, tokens.S3, 0, tokens.S3)
+        words.setSpacing(2)
+        words.addStretch(1)
+        self.title = _label("", size=14, weight=500, color=TEXT)
+        self.sub = _label("", size=12, color=TEXT_2)
+        self.sub.setWordWrap(True)
+        self.sub.hide()
+        self.title.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)   # never cut by its control
+        self.sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        for w in (self.title, self.sub):
+            words.addWidget(w)
+        words.addStretch(1)
+        h.addLayout(words, 1)
+        if self.control is not None:
+            h.addWidget(self.control, 0, Qt.AlignmentFlag.AlignVCenter)
+        # what the row showed before: kept for what reads them (the token's masked text, its state), never drawn
+        self.value, self.dot, self.chev = _label("", size=13, color=TEXT_2), StatusDot(), _Chevron()
+        for w in (self.value, self.dot, self.chev):
+            w.setParent(self.head)
+            w.hide()
 
     def set_open(self, on: bool, animate: bool = True) -> None:
+        if not self.folded:
+            return   # nothing folded: the control is on the row
         self.is_open = on
+        if on:
+            self.clip.show()
         end = self.clip.sizeHint().height() if on else 0
         start = self.clip.maximumHeight() if self.clip.maximumHeight() < 16777215 else self.clip.height()
 
@@ -502,6 +566,8 @@ class SettingRow(QWidget):
         def done() -> None:
             if self.is_open:
                 self.clip.setMaximumHeight(16777215)  # grows with its content while open
+            else:
+                self.clip.hide()
             self.chev.angle = 90.0 if self.is_open else 0.0
             self.chev.update()
         if self._anim is not None:
@@ -510,12 +576,16 @@ class SettingRow(QWidget):
             except RuntimeError:
                 pass
         self._anim = motion.tween(self, float(start), float(end), OPEN_MS if animate else 0, step, done,
-                                  curve=QEasingCurve.Type.OutCubic)
+                                  curve=motion.CURVE)
 
-    def set_texts(self, title: str, value: str, state: str) -> None:
+    def set_texts(self, title: str, value: str, state: str, sub: str | None = None) -> None:
+        """`sub`: the grey line (None leaves it as it is). `value` and `state` are no longer drawn."""
         self.title.setText(title)
         self.value.setText(value)
         self.dot.set_state(state)
+        if sub is not None:
+            self.sub.setText(sub)
+            self.sub.setVisible(bool(sub))
 
 
 class ConnectionRow(SettingRow):
@@ -524,8 +594,11 @@ class ConnectionRow(SettingRow):
 
     def __init__(self, icon: str, body: QWidget) -> None:
         self._icon = icon
-        super().__init__(body)
+        super().__init__(body, folded=True)
         self.head.setFixedHeight(60)
+        self.head.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.head.mouseReleaseEvent = lambda e: (  # type: ignore[method-assign]
+            self.toggled.emit(self, not self.is_open) if e.button() == Qt.MouseButton.LeftButton else None)
         self.clip.setEnabled(False)  # closed: Tab goes past what nobody sees
 
     def _fill_head(self, h: QHBoxLayout) -> None:
@@ -540,6 +613,9 @@ class ConnectionRow(SettingRow):
         for w in (self.title, self.value):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             words.addWidget(w)
+        self.working = WorkingLine(size=12, color=TEXT_2)  # in the value's place
+        self.working.hide()
+        words.addWidget(self.working, 0, Qt.AlignmentFlag.AlignLeft)
         words.addStretch(1)
         h.addLayout(words, 1)
         self.act = SettingsPanel._button()
@@ -554,11 +630,15 @@ class ConnectionRow(SettingRow):
         self.clip.setEnabled(on)
         super().set_open(on, animate)
 
-    def set_texts(self, title: str, value: str, more: str, act: str = "") -> None:
-        """`more`: what "..." is called by a screen reader. `act`: the button, "" for none."""
+    def set_texts(self, title: str, value: str, more: str, act: str = "", waiting: bool = False) -> None:
+        """`more`: what "..." is called by a screen reader. `act`: the button, "" for none.
+        `waiting`: the value is something being done (client/gui/working.py)."""
         self.title.setText(title)
         self.value.setText(value)
-        self.value.setToolTip(value)
+        self.value.setVisible(not waiting)
+        self.working.setVisible(waiting)
+        self.working.set_text(value if waiting else "", waiting)
+        self.value.setToolTip(plain_tip(value))
         self.chev.setAccessibleName(f"{title}: {more}")
         self.chev.setAccessibleDescription(value)
         self.chev.setToolTip(more)
@@ -579,6 +659,13 @@ class SettingsCard(QFrame):
         self.col.addWidget(self.caps)
         self.col.addSpacing(4)
         self.rows: list[SettingRow] = []
+        self.flat = False
+
+    def set_flat(self, on: bool) -> None:
+        """In the sheet: no frame and no fill, the rows lie on the panel with their hairlines (few boxes)."""
+        self.flat = bool(on)
+        self.col.setContentsMargins(0, 0, 0, 0) if on else self.col.setContentsMargins(16, 14, 16, 2)
+        self.update()
 
     def add(self, row: SettingRow) -> SettingRow:
         if self.rows:
@@ -591,6 +678,8 @@ class SettingsCard(QFrame):
         return row
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        if self.flat:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(HAIR, 1))
@@ -662,9 +751,9 @@ class PlanCard(QWidget):
         head.setSpacing(8)
         self.title = _label("", size=13, weight=700)
         head.addWidget(self.title)
-        self.chip = _label("", size=10, color=ACCENT)
-        self.chip.setStyleSheet(f"font-size: 10px; color: {ACCENT}; background: rgba(255,107,74,0.12); "
-                                "border-radius: 8px; padding: 1px 7px;")
+        self.chip = _label("", size=10)
+        themes.styled(self.chip, lambda: f"font-size: 10px; color: {tokens.ACCENT}; background: {widgets_rgba(tokens.ACCENT, 0.12)}; "
+                                         "border-radius: 8px; padding: 1px 7px;")
         head.addWidget(self.chip)
         head.addStretch(1)
         self.count = _label("", size=11, color=TEXT_3)
@@ -710,11 +799,11 @@ class PlanCard(QWidget):
             r = QHBoxLayout(row)
             r.setContentsMargins(0, 3, 0, 3)
             r.setSpacing(8)
-            ic = QLabel()
+            ic = PlainLabel()
             ic.setPixmap(line_icon("gear", TEXT_3, 13).pixmap(13, 13))
             r.addWidget(ic)
-            text = QLabel(f"<span style='color:{TEXT_2}'>{label}:</span> <span style='color:{TEXT_3}'>{old}</span>"
-                          f" <span style='color:{TEXT_3}'>→</span> <b style='color:{TEXT}'>{new}</b>")
+            text = PlainLabel(f"<span style='color:{TEXT_2}'>{html.escape(str(label))}:</span> <span style='color:{TEXT_3}'>{html.escape(str(old))}</span>"
+                          f" <span style='color:{TEXT_3}'>→</span> <b style='color:{TEXT}'>{html.escape(str(new))}</b>")
             text.setTextFormat(Qt.TextFormat.RichText)
             text.setStyleSheet("font-size: 12px;")
             text.setWordWrap(True)  # a long value wraps instead of losing its end
@@ -761,8 +850,8 @@ class PlanCard(QWidget):
             self._shown = v
             self.effect.setOpacity(max(0.0, min(1.0, v)))
             self.place()
-        motion.tween(self, self._shown, target, 260 if on else 160, step,
-                     (None if on else self.hide), curve=QEasingCurve.Type.OutBack if on else QEasingCurve.Type.InCubic)
+        motion.tween(self, self._shown, target, motion.PLAN_RISE if on else motion.PLAN_SINK, step,
+                     (None if on else self.hide), curve=motion.OVERSHOOT if on else motion.LEAVE)
 
     def card_height(self) -> int:
         """Height at the card's real width: a wrapped change line counts its
@@ -815,6 +904,10 @@ def _run_glyph():
 # ---------------------------------------------------------------------- the panel
 class SettingsPanel(QWidget):
     saved = Signal(str)  # "saved" (voice/options written) or "connected" (a new token accepted and written)
+    language_picked = Signal(str)   # the rows were named again, in this language: the sheet's words follow them
+    page_wanted = Signal(str)   # in the sheet: a row was opened from outside, show its page (settings_sheet.py)
+    news_requested = Signal(str)  # a row of the Novidades card: show that announcement's panel again
+    news_listed = Signal(bool)    # there is, or no longer is, an announcement to see again: the sheet shows or hides the page
 
     def __init__(self) -> None:
         super().__init__()
@@ -828,8 +921,11 @@ class SettingsPanel(QWidget):
         self._poll.setInterval(POLL_MS)
         self._poll.timeout.connect(self._check_result)
         self._loading = False
+        self.in_sheet = False     # shown one group at a time inside the settings sheet
+        self.page: str | None = None
 
         col = QVBoxLayout(self)
+        self.col = col
         col.setContentsMargins(20, 6, 20, 0)
         col.setSpacing(6)
         self.title = _label(size=22, weight=600, heading=True)
@@ -848,6 +944,7 @@ class SettingsPanel(QWidget):
 
         scroll = QScrollArea()
         self.scroll = scroll
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # Tab goes from control to control; the area itself shows no ring
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         host = QWidget()
@@ -859,25 +956,28 @@ class SettingsPanel(QWidget):
 
         # -- Voz e idioma ----------------------------------------------------------------
         self.card_voice = SettingsCard()
-        self.language_box = QComboBox()
+        self.language_box = PickList()
         for code, name in voices.LANGUAGES.items():
             self.language_box.addItem(name, code)
-        self.row_language = self._row(self.card_voice, self._wrap(self.language_box))
+        self.switch_rows: list[tuple[SettingRow, CheckRow]] = []
+        self.row_language = self._row(self.card_voice, control=self.language_box)
         voice_body = QWidget()
         vr = QHBoxLayout(voice_body)
         vr.setContentsMargins(0, 0, 0, 0)
         vr.setSpacing(8)
-        self.voice_box = QComboBox()
-        for box in (self.language_box, self.voice_box):  # the window is 440 px: never grow to the longest name
-            box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            box.setMinimumContentsLength(12)
-        vr.addWidget(self.voice_box, 1)
+        self.voice_box = PickList()
+        for box in (self.language_box, self.voice_box):
+            # as wide as its longest name when there is room; in the smallest window it gives way to the row's
+            # title, down to 110 px, and the name is cut in the list, not the title
+            box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            box.setMinimumWidth(110)
         self.listen_btn = self._button()
         self.listen_btn.clicked.connect(self._listen)
         vr.addWidget(self.listen_btn)
-        self.row_voice = self._row(self.card_voice, voice_body)
+        vr.addWidget(self.voice_box)
+        self.row_voice = self._row(self.card_voice, control=voice_body)
         self.voice_cmd_box = CheckRow()
-        self.row_vcmd = self._row(self.card_voice, self._wrap(self.voice_cmd_box.row()))
+        self.row_vcmd = self._switch_row(self.card_voice, self.voice_cmd_box)
         form.addWidget(self.card_voice)
 
         # -- Jogo --------------------------------------------------------------------------
@@ -887,17 +987,16 @@ class SettingsPanel(QWidget):
         db.setContentsMargins(0, 0, 0, 0)
         db.setSpacing(10)
         self.duck_box = CheckRow()
-        db.addLayout(self.duck_box.row())
+        self.duck_value = _label(size=12, color=TEXT_2)  # the sentence, over the bar it speaks of
+        self.duck_value.setWordWrap(True)
+        db.addWidget(self.duck_value)
         self.duck_slider = VolumeScale()
         db.addWidget(self.duck_slider)
-        self.duck_value = _label(size=13, color=TEXT_2)  # the sentence; the scale shows the number
-        self.duck_value.hide()
-        db.addWidget(self.duck_value)
         self.duck_grid = DuckGrid()
         db.addWidget(self.duck_grid)
-        self.row_duck = self._row(self.card_game, duck_body)
+        self.row_duck = self._switch_row(self.card_game, self.duck_box, duck_body)
         self.follow_box = CheckRow()
-        self.row_follow = self._row(self.card_game, self._wrap(self.follow_box.row()))
+        self.row_follow = self._switch_row(self.card_game, self.follow_box)
         form.addWidget(self.card_game)
 
         # -- Conexões: the player's music (client/music.py) ------------------------------------
@@ -931,40 +1030,53 @@ class SettingsPanel(QWidget):
         # -- Privacidade ---------------------------------------------------------------------
         self.card_privacy = SettingsCard()
         self.history_box = CheckRow()
-        self.row_history = self._row(self.card_privacy, self._wrap(self.history_box.row()))
+        self.row_history = self._switch_row(self.card_privacy, self.history_box)
         self.rec_box = CheckRow()
-        self.row_rec = self._row(self.card_privacy, self._wrap(self.rec_box.row()))
+        self.row_rec = self._switch_row(self.card_privacy, self.rec_box)
         # "Share my questions" (server/anon_questions.py): shown only when the server
         # advertises it (store on, privacy text live) - set_share_available().
         self.share_box = CheckRow()
-        self.row_share = self._row(self.card_privacy, self._wrap(self.share_box.row()))
+        self.row_share = self._switch_row(self.card_privacy, self.share_box)
         self.row_share.setVisible(False)
-        rem_body = QWidget()
-        rr = QHBoxLayout(rem_body)
-        rr.setContentsMargins(0, 0, 0, 0)
-        rr.setSpacing(8)
-        self.remembered_info = _label(size=13, color=TEXT_2)
-        self.remembered_info.setWordWrap(True)
-        rr.addWidget(self.remembered_info, 1)
         self.forget_btn = self._button()
         self.forget_btn.clicked.connect(self._forget_games)
-        rr.addWidget(self.forget_btn)
-        self.row_remembered = self._row(self.card_privacy, rem_body)
+        self.row_remembered = self._row(self.card_privacy, control=self.forget_btn)
+        self.remembered_info = self.row_remembered.sub   # how many games: the row's grey line
+        self.remembered_info.show()
         form.addWidget(self.card_privacy)
 
         # -- Conta -----------------------------------------------------------------------------
         self.card_account = SettingsCard()
         self.field = QLineEdit()
         self.field.returnPressed.connect(self._submit)
-        self.row_token = self._row(self.card_account, self._wrap(self.field))
+        self.token_btn = self._button()
+        self.row_token = self._row(self.card_account, self._wrap(self.field), control=self.token_btn, folded=True)
         # Avançado: own keys for Voz / Ouvido, and the Links tab's "Limpar" (2026-11-23)
         self.advanced = AdvancedSection()
-        self.row_keys = self._row(self.card_account, self.advanced)
+        self.keys_btn = self._button()
+        self.row_keys = self._row(self.card_account, self.advanced, control=self.keys_btn, folded=True)
+        for btn, row in ((self.token_btn, self.row_token), (self.keys_btn, self.row_keys)):
+            btn.clicked.connect(lambda _=False, r=row: r.toggled.emit(r, not r.is_open))
         form.addWidget(self.card_account)
+
+        # -- Aparência: the window's look, on screen and kept at once (client/gui/appearance.py) -----
+        from client.gui.appearance import AppearanceCard
+        self.card_look = AppearanceCard()
+        form.addWidget(self.card_look)
+        # -- Novidades: the announcements the server still sends, to see one again (client/news.py).
+        # Hidden while there is none.
+        self.card_news = SettingsCard()
+        self.card_news.col.setContentsMargins(16, 14, 16, 10)
+        self.news_rows: list[QPushButton] = []
+        self.card_news.hide()
+        form.addWidget(self.card_news)
 
         self.status = _label(size=13, color=TEXT_2)
         self.status.setWordWrap(True)
         form.addWidget(self.status)
+        self.working = WorkingLine(size=13, color=TEXT_2)  # the token being checked
+        self.working.hide()
+        form.addWidget(self.working, 0, Qt.AlignmentFlag.AlignLeft)
         self.plan_room = QWidget()  # room under the last card while the plan card is up
         self.plan_room.setFixedHeight(0)
         form.addWidget(self.plan_room)
@@ -995,8 +1107,19 @@ class SettingsPanel(QWidget):
         self.row_share.setVisible(bool(on))
 
     # ------------------------------------------------------------------ building blocks
-    def _row(self, card: SettingsCard, body: QWidget) -> SettingRow:
-        return self._add_row(card, SettingRow(body))
+    def _row(self, card: SettingsCard, body: QWidget | None = None, control: QWidget | None = None,
+             folded: bool = False) -> SettingRow:
+        return self._add_row(card, SettingRow(body, control, folded))
+
+    def _switch_row(self, card: SettingsCard, box: CheckRow, body: QWidget | None = None) -> SettingRow:
+        """A row whose control is a switch on `box`. The box stays the value (read, compared, saved); it and
+        its words are not drawn: the words are the row's grey line."""
+        for w in (box, box.label):
+            w.setParent(self)
+            w.hide()
+        row = self._row(card, body, control=Switch(box))
+        self.switch_rows.append((row, box))
+        return row
 
     def _add_row(self, card: SettingsCard, row: SettingRow) -> SettingRow:
         card.add(row)
@@ -1023,15 +1146,78 @@ class SettingsPanel(QWidget):
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         return b
 
+    def set_news(self, items: list) -> None:
+        """The Novidades card's rows: [{id, title}], newest first. A click asks for that panel again."""
+        for button in self.news_rows:
+            self.card_news.col.removeWidget(button)
+            button.deleteLater()
+        self.news_rows = []
+        for item in items or []:
+            news_id, title = str(item.get("id", "")), str(item.get("title", ""))
+            if not news_id or not title:
+                continue
+            button = QPushButton(title)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFixedHeight(36)
+            themes.styled(button, lambda: (   # the hover is the theme's colour, read when the theme changes
+                f"QPushButton {{ text-align: left; background: transparent; border: none; color: {TEXT};"
+                f" font-size: 14px; padding: 0; }} QPushButton:hover {{ color: {tokens.ACCENT}; }}"))
+            button.clicked.connect(lambda _=False, i=news_id: self.news_requested.emit(i))
+            self.card_news.col.addWidget(button)
+            self.news_rows.append(button)
+        self.card_news.setVisible(bool(self.news_rows) and self.page in (None, "news"))
+        self.news_listed.emit(bool(self.news_rows))
+
     def _row_toggled(self, row: SettingRow, on: bool) -> None:
-        """One row open at a time."""
+        """One folded row open at a time. A row with its control on it has nothing to open."""
+        if not row.folded:
+            return
         for other in self.rows:
             if other is not row and other.is_open:
                 other.set_open(False)
         row.set_open(on)
+        self._row_values()   # the row's button says what it does now
 
     def open_row(self, row: SettingRow) -> None:
+        if self.in_sheet:
+            for key, card in self.cards().items():
+                if row in card.rows and key != self.page:
+                    self.page_wanted.emit(key)
         self._row_toggled(row, True)
+
+    # ------------------------------------------------------------------ in the sheet
+    def cards(self) -> dict:
+        """The groups, by the sheet's page keys (client/gui/settings_sheet.PAGES)."""
+        return {"voice": self.card_voice, "game": self.card_game, "connections": self.card_connections,
+                "privacy": self.card_privacy, "account": self.card_account, "look": self.card_look,
+                "news": self.card_news}
+
+    def set_sheet(self, on: bool) -> None:
+        """Inside the settings sheet: no title, intro or glow of its own (the sheet names the page),
+        and one group at a time (`set_page`)."""
+        self.in_sheet = bool(on)
+        for w in (self.title, self.intro):
+            w.setVisible(not on)
+        self.version_label.setVisible(not on and self.version != "0.0.0")
+        self.col.setContentsMargins(tokens.S5 if on else 20, 0 if on else 6, tokens.S3 if on else 20, 0)
+        for card in self.cards().values():
+            card.caps.setVisible(not on)
+            card.set_flat(on)
+        self.set_page(self.page or "voice" if on else None)
+
+    def set_sheet_tight(self, on: bool) -> None:
+        """The sheet in a small window: thinner sides, so the rows keep the width they had as a page."""
+        if self.in_sheet:
+            self.col.setContentsMargins(tokens.S2 if on else tokens.S5, 0, tokens.S1 if on else tokens.S3, 0)
+
+    def set_page(self, key: str | None) -> None:
+        """One group's rows alone (None: all of them, the page the panel was before the sheet)."""
+        self.page = key
+        for k, card in self.cards().items():
+            card.setVisible(key is None or k == key)
+        if not self.news_rows:
+            self.card_news.hide()   # Novidades with nothing to see again is never shown
+        self.scroll.verticalScrollBar().setValue(0)
 
     # ------------------------------------------------------------------ values
     def show_advanced(self) -> None:
@@ -1064,7 +1250,7 @@ class SettingsPanel(QWidget):
         self.share_box.setChecked(self.share_was_on)
         self.follow_box.setChecked(load_follow_up_seconds() > 0)
         self.voice_cmd_box.setChecked(load_voice_commands())
-        self.status.setText("")
+        self._set_status("")
         self.advanced.reload(self.ui_language)
         self.spotify_here = music.Backend().spotify_installed()
         self.duck_grid.set_counts(ducking.daily_counts(30))
@@ -1096,6 +1282,7 @@ class SettingsPanel(QWidget):
         idx = self.voice_box.findData(select or voices.DEFAULT_VOICE_FOR[self.ui_language])
         self.voice_box.setCurrentIndex(max(0, idx))
         self.voice_box.blockSignals(False)
+        self.voice_box.fit()
 
     def _onoff(self, on: bool) -> str:
         return self._u("set_on" if on else "set_off")
@@ -1103,10 +1290,12 @@ class SettingsPanel(QWidget):
     def _relabel(self) -> None:
         s, u = self._s, self._u
         self.title.setText(ui(self.ui_language, "nav_settings"))
+        self.language_picked.emit(self.ui_language)   # the sheet's words are the rows' language, saved or only picked
         self.version_label.setText(u("set_version", version=self.version))
         self.intro.setText(u("set_intro"))
         self.card_voice.caps.setText(u("set_card_voice").upper())
         self.card_game.caps.setText(u("set_card_game").upper())
+        self.card_look.set_language(self.ui_language)
         self.card_connections.caps.setText(u("set_card_connections").upper())
         self.services["spotify"].connected = load_spotify_connected()
         for service, body in self.services.items():
@@ -1115,6 +1304,7 @@ class SettingsPanel(QWidget):
         self._youtube_row()
         self.card_privacy.caps.setText(u("set_card_privacy").upper())
         self.card_account.caps.setText(u("set_card_account").upper())
+        self.card_news.caps.setText(u("set_card_news").upper())
         self.listen_btn.setText(s("listen"))
         self.save_btn.setText(s("save"))
         self.plan.lang = self.ui_language
@@ -1156,7 +1346,8 @@ class SettingsPanel(QWidget):
             self.youtube.reload(self.ui_language)
             # never "connected": Ombri doesn't look whether someone is signed in
             self.row_youtube.set_texts("YouTube", u(f"conn_yt_value_{shown[0]}"), u("conn_more"),
-                                       u("conn_sign_in") if self.youtube.row_signs_in() else "")
+                                       u("conn_sign_in") if self.youtube.row_signs_in() else "",
+                                       waiting=shown[0] == "closing")
 
     def _youtube_sign_in(self) -> None:
         self.youtube.sign_in()
@@ -1201,8 +1392,17 @@ class SettingsPanel(QWidget):
             tok, state = "••••" + self.saved_token[-4:], "on"
         else:
             tok, state = u("set_token_none"), "attention"
-        self.row_token.set_texts(u("set_token"), tok, state)
+        self.row_token.set_texts(u("set_token"), tok, state, sub=tok)
         self.row_keys.set_texts(u("set_keys"), "", "off")
+        self.token_btn.setText(u("set_close" if self.row_token.is_open else "set_change"))
+        self.keys_btn.setText(u("set_close" if self.row_keys.is_open else "set_show"))
+        for btn, row in ((self.token_btn, self.row_token), (self.keys_btn, self.row_keys), (self.forget_btn, self.row_remembered)):
+            btn.setAccessibleName(f"{row.title.text()}: {btn.text()}")
+        for row, box in self.switch_rows:   # the box's sentence is the row's grey line
+            row.sub.setText(box.text())
+            row.sub.setVisible(bool(box.text()))
+            row.control.setAccessibleName(row.title.text())
+            row.control.setAccessibleDescription(box.text())
         # what Ombri found: nothing here needs filling in
         on = self.services["spotify"].connected
         self.row_spotify.set_texts("Spotify", u("conn_value_off" if not on else "conn_value_spotify" if self.spotify_here
@@ -1212,10 +1412,11 @@ class SettingsPanel(QWidget):
         on = self.duck_box.isChecked()
         self.duck_slider.setEnabled(on)
         self.duck_value.setEnabled(on)
+        self.row_duck.clip.setVisible(on)   # off: the row alone, no bar to set
         self.duck_value.setText(self._s("duck_level", n=self.duck_slider.value() * 10))
         self.duck_slider.setAccessibleName(self.duck_value.text())
         when = ducking.last_adjusted()
-        self.duck_slider.set_texts(**{"while": self._u("vol_while"), "last": self._u("vol_last"),
+        self.duck_slider.set_texts(**{"last": self._u("vol_last"),
                                       "when": _ago(when, self.ui_language), "min": self._u("vol_min"),
                                       "max": self._u("vol_max")})
         self._diff()
@@ -1300,7 +1501,8 @@ class SettingsPanel(QWidget):
         self._diff()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        paint_glow(self)
+        if not self.in_sheet:   # the sheet is a plain panel: one surface, no glow under the rows
+            paint_glow(self)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1316,7 +1518,7 @@ class SettingsPanel(QWidget):
         self.ui_language = self.language_box.currentData()
         self._fill_voices()
         self._relabel()
-        self.status.setText("")
+        self._set_status("")
 
     def selected_voice(self) -> str:
         return self.voice_box.currentData() or voices.DEFAULT_VOICE
@@ -1335,7 +1537,11 @@ class SettingsPanel(QWidget):
         threading.Thread(target=play, daemon=True).start()
 
     # ------------------------------------------------------------------ saving
-    def _set_status(self, text: str, color: str) -> None:
+    def _set_status(self, text: str, color: str = TEXT_2, waiting: bool = False) -> None:
+        """While waiting the working line shows the words; `status` keeps them."""
+        self.status.setVisible(not waiting)
+        self.working.setVisible(waiting)
+        self.working.set_text(text if waiting else "", waiting)
         self.status.setText(text)
         self.status.setStyleSheet(f"font-size: 13px; color: {color};")
 
@@ -1364,7 +1570,7 @@ class SettingsPanel(QWidget):
         self.field.setText(clean_token(self.field.text()))
         self.save_btn.setEnabled(False)
         self.field.setEnabled(False)
-        self._set_status(self._s("checking"), TEXT_2)
+        self._set_status(self._s("checking"), waiting=True)
         self._poll.start()
 
     def _check_result(self) -> None:
@@ -1384,7 +1590,8 @@ class SettingsPanel(QWidget):
             self._set_status(self._s("connected", name=name), T.states.listening)
             self.saved.emit("connected")
             return
-        self.field.setFocus()
+        if self.isVisible():   # closed meanwhile: the keyboard is the player's, wherever they are typing
+            self.field.setFocus()
         if kind == "rejected":
             self._set_status(self._s("rejected_status"), T.accent)
         else:
@@ -1395,6 +1602,7 @@ class SettingsPanel(QWidget):
         plan card goes (nothing left unsaved)."""
         self.saved_token = load_saved_token()
         self.history_was_on = _read_user_settings().get("play_history") is True
+        self.share_was_on = _read_user_settings().get("share_questions") is True   # or "off" is not written next time
         self.field.setPlaceholderText(self._s("token_keep" if self.saved_token else "token_placeholder"))
         self.base = self._values()
         self.plan.kept.clear()

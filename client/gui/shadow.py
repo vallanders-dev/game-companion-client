@@ -217,6 +217,22 @@ def _motion(key: str) -> _Motion:
     return _motions[key]
 
 
+def blinking(state: str, t: float) -> bool:
+    """The eyelids are down at `t`, in a state that blinks."""
+    return _BLINKS.get(state, 0.0) > 0 and (t % BLINK_EVERY) < BLINK_LEN
+
+
+def at_rest(key: str, state: str, look: tuple[float, float] | None) -> bool:
+    """`key`'s Ombri is in the state's pose, its eyes are where `look` says and its rim's colours do not turn: only
+    the hair and the bob still sway, slowly. Whoever draws it may draw it less often until this changes."""
+    mo = _motions.get(key)
+    if mo is None or mo.cur is None or _SPIN.get(state):
+        return False
+    gx, gy = look or (0.0, 0.0)
+    return (max(abs(a - b) for a, b in zip(mo.cur, _targets(state))) < 0.01
+            and abs(mo.gaze[0] - gx) < 0.01 and abs(mo.gaze[1] - gy) < 0.01)
+
+
 def _eye_path(cx: float, cy: float, w: float, ht: float, hb: float, k: float) -> QPainterPath:
     """An eye from four points (left, top, right, bottom): k = 0.552 rounds it into
     an ellipse, 0 makes a diamond; hb = 0 flattens the bottom (a half-moon)."""
@@ -256,14 +272,17 @@ def _eyes(painter: QPainter, s: float, state: str, t: float, level: float, big: 
 
 def draw_shadow(painter: QPainter, center: QPointF, box: float, state: str, t: float, *,
                 level: float = 0.0, calm: bool = False, ring: QColor | None = None,
-                look: tuple[float, float] | None = None) -> None:
+                look: tuple[float, float] | None = None, key: str | None = None, still: bool = False) -> None:
     """Ombri in a `box` x `box` square at `center`. `level` (0..1) is the voice's
     loudness while speaking; `ring` outlines the box (in game: click-through cue);
-    `look` (-1..1 each way) is where the cursor is, for the eyes to follow."""
+    `look` (-1..1 each way) is where the cursor is, for the eyes to follow.
+    `key`: whose eased motion this is - two Ombris on screen at once (the sidebar's head, the
+    in-game window) each need their own, or one's gaze and pose pull the other's. `still`: no
+    easing at all, the state's own pose looking straight ahead: one picture per state and `t`."""
     state = state if state in _POSE else "idle"
     s = box * 0.9
     level = max(0.0, min(1.0, level))
-    mo = _motion("calm" if calm else "main")
+    mo = _Motion() if still else _motion(key or ("calm" if calm else "main"))
     m = mo.step(state, look, time.monotonic())
     tilt, bright, talk, hair, bob_w, _spin, echo, gaze_w = m[:8]
     bright += talk * (0.4 * level - 0.15)   # speaking: 0.6 + 0.4 * level

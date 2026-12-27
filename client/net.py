@@ -371,6 +371,7 @@ class ServerSession:
         # None when the server doesn't send it.
         self.usage: tuple[int, int] | None = None
         self.announce: dict | None = None   # the server's current announcement, if any
+        self.news: list[dict] = []          # the news panel's announcements, cleaned (client/news.py)
         # What this server can do beyond the base protocol (auth_ok.features,
         # servers from 2026-10-31 on; empty for older ones). The app shows
         # "Minhas notas" only with "notes" and sends a recap turn only with
@@ -427,6 +428,9 @@ class ServerSession:
             self.usage = (int(msg["usage_count"]), int(msg["daily_cap"]))
         announce = msg.get("announce")
         self.announce = announce if isinstance(announce, dict) and announce.get("id") else None
+        from client import news as news_rules
+
+        self.news = news_rules.clean(msg.get("news"))
         survey = msg.get("survey")  # the personality test invite (0.1.20+)
         self.survey = survey if isinstance(survey, dict) and survey.get("id") and survey.get("code") else None
         features = msg.get("features")

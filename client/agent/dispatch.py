@@ -6,6 +6,7 @@ the announce callback that speaks / shows the launch-check line.
   call(tool, args, *, game_dir, journal, announce, language, task_id, call_id)
       -> {task_id, call_id, "ok": True, "result": ...} | {task_id, call_id, "ok": False, "error": "network" | "refused", "reason"}
 
+error "needs_yes" = a change outside what the gamer said yes to (the plan's `binds`): nothing was written.
 error "network" = a lookup or download failed; "failed" = any other failure of a step (a locked jar, the
 antivirus, a bad reply) - for both, EVERY change of this task was already rolled back. "rollback_incomplete"
 = a step failed AND part of the task could not be put back: never say the game is as before.
@@ -23,17 +24,17 @@ from client.agent.journal import Journal, Refused, TaskFailed
 def call(tool: str, args: dict | None, *, game_dir: str | Path, journal: Journal | None = None,
          announce=None, language: str = "pt", launcher_dir: str | Path | None = None, fetch=None, api=None,
          running_check=None, launch_kwargs: dict | None = None, task_id: str | None = None,
-         call_id: str | None = None, close_errors=None, game: str = "") -> dict:
+         call_id: str | None = None, close_errors=None, game: str = "", lookup=None) -> dict:
     """`game`: the call's own ("" = the default pack's, client/agent/packs.py)."""
     ids = {k: v for k, v in (("task_id", task_id), ("call_id", call_id)) if v is not None}
-    ctx = {"language": language, "launcher_dir": launcher_dir, "fetch": fetch, "api": api,
+    ctx = {"language": language, "launcher_dir": launcher_dir, "fetch": fetch, "api": api, "lookup": lookup,
            "running_check": running_check, "launch_kwargs": launch_kwargs, "close_errors": close_errors}
     return {**ids, **_call(tool, args, Path(game_dir), journal, announce, ctx, game)}
 
 
 def _call(tool, args, root, journal, announce, ctx, game) -> dict:
     pack = packs.get(game)
-    args = dict(args or {})
+    args = dict(args) if isinstance(args, dict) else {}  # anything else has no arguments: still answered
     try:
         if tool == "undo_all":
             # Combo's "Não consegui" (0.2.3): the server asks for everything back before it says so. The same journal
@@ -53,23 +54,43 @@ def _call(tool, args, root, journal, announce, ctx, game) -> dict:
             if journal.accepted:
                 _clear_leftovers(pack, ctx)
             journal.guard()  # the yes, a pack, no anti-cheat, the game closed: before any pack's own code
+            # The yes was for the plan on the card (audit, 2026-12-23): a change that is neither a step the gamer
+            # accepted nor a repair of what this job did is refused here, whatever the server says. Nothing is written.
+            if journal.binds is not None and not _covered(pack, tool, args, journal):
+                raise Refused("needs_yes")
             return {"ok": True, "result": pack.change(tool, journal, args, ctx)}
         if tool == "launch_check" and pack.changes:
             if announce is None:
                 raise Refused("announce")  # a window never opens unannounced
             if pc_base.anticheat_in(root):
                 raise Refused("anticheat")
+            # The game starts only inside a job the gamer said yes to (audit, 2026-12-23): the server opens it only
+            # after the plan's steps (server/agent_loop.py _apply), and those needed this same journal.
+            if journal is None or not journal.accepted:
+                raise Refused("no_yes")
+            if journal.pack.key != pack.key:
+                raise Refused("game")
             _clear_leftovers(pack, ctx)
             return {"ok": True, "result": pack.open_check(root, args, {**ctx, "announce": announce, "journal": journal})}
         raise Refused("tool", str(tool)[:40])
     except TaskFailed as e:
         return _failed(e.kind, e.rollback)
     except Refused as e:
+        if e.code == "needs_yes":  # its own error: the server asks for another way or puts everything back
+            return {"ok": False, "error": "needs_yes"}
         return {"ok": False, "error": "refused", "reason": e.code}
     except Exception:  # noqa: BLE001 - the server always gets an answer
         if tool in pack.changes and journal is not None:
             return _failed("failed", journal.rollback())
         return {"ok": False, "error": "failed"}
+
+
+def _covered(pack, tool, args, journal) -> bool:
+    """The pack's answer; arguments it cannot read cover nothing (and undo nothing: no change was started)."""
+    try:
+        return pack.covers(tool, args, journal) is True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _clear_leftovers(pack, ctx: dict) -> None:

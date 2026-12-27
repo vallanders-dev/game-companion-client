@@ -22,9 +22,11 @@ from PySide6.QtCore import QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import QWidget
 
+from client.gui import motion
+
 P = 5  # screen px per sky pixel
 FPS = 12
-FADE_MS = 600
+FADE_MS = motion.SKY_FADE
 
 
 def is_minecraft(game: str | None) -> bool:

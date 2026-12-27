@@ -1,8 +1,8 @@
 """client/gui/hints.py - one-line contextual hints that teach the player what
 to do (owner, 2026-11-24): the first time a new thing appears, a line in the
 player's language ("Diga \"outra\" pra ver mais, ou \"essa\" pra escolher")
-along the bottom of the thing itself, fading on its own, with a "não mostrar
-de novo" tick. Each hint shows at most MAX_SHOWS times, then never again;
+along the bottom of the thing itself, fading on its own, with a cross that
+turns it off for good ("não mostrar de novo"). Each hint shows at most MAX_SHOWS times, then never again;
 remembered locally per hint id (`hints.json` next to the pane's files - a
 count and a tick, never a question or an answer).
 
@@ -16,8 +16,7 @@ after the pane's own three):
   is kept, typed_no_screen when the first typed question goes (a typed turn
   carries no picture of the screen; the key does);
 - the window (client/gui/main_window.py): note_recall again on "Minhas
-  notas" (same id: one budget), recipe_in_chat when the brewing strip shows
-  on the home column with the chat closed, and in the footer line's place,
+  notas" (same id: one budget), and along the bottom of the conversation,
   one at a time: ask_screen the first time a game is on the card and the
   state is "Pronto" (everyone: the screen is the product's trick and nothing
   on the window says the key sends it), then pad_ask the next time the
@@ -44,12 +43,14 @@ import json
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QCheckBox, QGraphicsOpacityEffect, QGridLayout, QLabel, QWidget
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QGraphicsOpacityEffect, QGridLayout, QPushButton, QWidget
 
-from client.gui import motion
+from client.gui.plain import PlainLabel
+from client.gui import indicator, motion, themes, tokens
 from client.gui.fonts import BODY_FAMILY, ensure_fonts_loaded
+from client.gui.widgets import line_icon
 
 HINTS = {
     "pane_open": {
@@ -85,12 +86,6 @@ HINTS = {
         "en": "To hear your notes later, say \"give me the report\"",
         "es": "Para oír tus notas después, di \"dame el reporte\"",
     },
-    # the home column (client/gui/main_window.py)
-    "recipe_in_chat": {
-        "pt": "A receita fica no chat, junto da resposta",
-        "en": "The recipe stays in the chat, with the answer",
-        "es": "La receta queda en el chat, con la respuesta",
-    },
     "ask_screen": {  # the footer line's place too, before pad_ask; {ask} from info.keys like the others
         "pt": "Pergunte \"o que é isso?\" com {ask}: eu olho a sua tela",
         "en": "Ask \"what is this?\" with {ask}: I look at your screen",
@@ -120,13 +115,20 @@ NO_AGAIN = {"pt": "não mostrar de novo", "en": "don't show again", "es": "no mo
 MAX_SHOWS = 3  # per hint id, over the player's whole use
 SHOW_MS = 7000  # up this long, then gone
 MIN_UP_MS = 2500  # a hint up for less than this is not replaced by another
-FADE_MS = 600
+FADE_MS = motion.HINT_FADE
 STORE_NAME = "hints.json"
-HEIGHT = 24  # one line; a narrow anchor wraps the text and the strip grows (see HintLabel.place)
+HEIGHT = 32  # one line; a narrow anchor wraps the text and the strip grows (see HintLabel.place)
 MARGIN = 8
-MAX_LINES = 3
+MAX_LINES = 4   # at 13 px the longest sentence takes four at the in-game window's smallest
 TICK_BESIDE_MIN = 120  # px of text room beside the tick; under that the tick goes under the text
-TEXT_PX, TICK_PX = 11, 10
+TEXT_PX = 13     # the app's own text size: a hint is read, not squinted at (Harry, 2026-12-24)
+MARK_PX = 18     # Ombri at the line's left: the hint is Ombri speaking
+CROSS_PX = 20    # the cross that closes it for good
+# Over a theme's background the hint on the conversation is a CARD of its own, like every card there: the cards'
+# fill, their hairline, their shadow (Harry, 2026-12-24: "dans son propre cadre, bien distinct"). As a strip of the
+# panel's colour it could not be told from what it stood on.
+CARD_PAD = 6     # room around the card for its shadow, as chat_view.SHADOW_PAD
+CARD_TOP = 4
 
 
 def strip_font(px: int) -> QFont:
@@ -219,16 +221,21 @@ class HintStore:
 
 
 class HintLabel(QWidget):
-    """The line itself: a dark rounded strip along the bottom of its anchor
-    with the text and the tick. Child of the anchor, so it is click-through
+    """The line itself, along the bottom of its anchor: Ombri, the words, and a cross that closes
+    it for good (`tick`: it was a checkbox "não mostrar de novo" until 2026-12-24; the words are
+    the cross's tooltip and what a screen reader says). In the window it is a plain line; `glass`
+    (the in-game window, over a picture or a guide) puts dark glass behind it. Child of the anchor, so it is click-through
     whenever the anchor is, and dies with it. One line when the text fits
     beside the tick; a narrow anchor (the smallest in-game pane, the home
     column's cards) wraps the text to two or three lines and, narrower still,
     puts the tick under it - the sentence is the teaching, never cut."""
 
     def __init__(self, anchor: QWidget, hint_id: str, text: str, lang: str, on_dismiss, inset: int = 0,
-                 top: int | None = None) -> None:
+                 top: int | None = None, glass: bool = False,
+                 backing: str | None = None) -> None:
         super().__init__(anchor)
+        self.glass = bool(glass)
+        self.backing = None if glass else backing   # the colour of what it sits on, opaque: what scrolls under is covered
         self.hint_id = hint_id
         self.text = text
         self.inset = max(0, int(inset))  # px kept free under the strip (a credit line, a button row)
@@ -237,20 +244,25 @@ class HintLabel(QWidget):
         self._tick_beside = True
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.label = QLabel(text, self)
+        self.label = PlainLabel(text, self)
         self.label.setFont(strip_font(TEXT_PX))
-        self.label.setStyleSheet("color: #F2F4F8; background: transparent;")
         self.label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tick = QCheckBox(NO_AGAIN.get(lang) or NO_AGAIN["pt"], self)
-        self.tick.setFont(strip_font(TICK_PX))
+        self.tick = QPushButton(self)
+        self.tick.setCheckable(True)   # pressed once: off for good (and what the old checkbox's callers set)
+        self.tick.setFixedSize(CROSS_PX, CROSS_PX)
+        self.tick.setIcon(line_icon("close", tokens.TEXT_2, 12))
+        self.tick.setIconSize(QSize(12, 12))
+        self.tick.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tick.setToolTip(NO_AGAIN.get(lang) or NO_AGAIN["pt"])
+        self.tick.setAccessibleName(self.tick.toolTip())
         self.tick.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tick.setStyleSheet("QCheckBox { color: #C9CED8; background: transparent; }"
-                                "QCheckBox::indicator { width: 10px; height: 10px; border: 1px solid #C9CED8;"
-                                " border-radius: 3px; background: transparent; }"
-                                "QCheckBox::indicator:checked { background: #C9CED8; }")
+        self.tick.setStyleSheet("QPushButton { border: none; border-radius: 6px; background: transparent; }"
+                                "QPushButton:hover { background: rgba(255,255,255,0.10); }")
         self.tick.toggled.connect(self._ticked)
+        self._mark = QPixmap.fromImage(indicator.icon_image(MARK_PX * 2))   # drawn at half size: sharp on a zoomed screen
         self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(10, 2, 8, 2)
+        self._dress()
+        themes.bus().changed.connect(self._theme_changed)
         self.grid.setHorizontalSpacing(8)
         self.grid.setVerticalSpacing(2)
         self.grid.addWidget(self.label, 0, 0)
@@ -267,13 +279,32 @@ class HintLabel(QWidget):
             self._on_dismiss(self.hint_id)
             self.go()
 
+    @property
+    def card(self) -> bool:
+        """A card of its own: on the conversation, over a theme's background (read now: the theme may change)."""
+        return bool(self.backing) and themes.current().family != "plain"
+
+    def card_rect(self) -> QRectF:
+        return QRectF(self.rect()).adjusted(CARD_PAD, CARD_TOP, -CARD_PAD, -CARD_PAD) if self.card else QRectF(self.rect())
+
+    def _dress(self) -> None:
+        side, top, bottom = (CARD_PAD, CARD_TOP, CARD_PAD) if self.card else (0, 0, 0)
+        self.grid.setContentsMargins(side + 8 + MARK_PX + 8, top + 2, side + 6, bottom + 2)
+        ink = "#F2F4F8" if self.glass else tokens.TEXT if self.card else tokens.TEXT_2
+        self.label.setStyleSheet(f"color: {ink}; background: transparent;")
+
+    def _theme_changed(self) -> None:
+        self._dress()
+        self.place()
+        self.update()
+
     def _shape(self, w: int) -> tuple[int, int, bool]:
         """(lines, height, tick beside) for a strip `w` px wide."""
         self.label.ensurePolished()  # a window style sheet may still touch the font: measure after it
         self.tick.ensurePolished()
         m = self.grid.contentsMargins()
         fm = self.label.fontMetrics()
-        tick_w = self.tick.sizeHint().width()
+        tick_w = self.tick.width()
         beside = w - m.left() - m.right() - self.grid.horizontalSpacing() - tick_w
         tick_beside = beside >= TICK_BESIDE_MIN
         room = beside if tick_beside else w - m.left() - m.right()
@@ -282,16 +313,18 @@ class HintLabel(QWidget):
         else:
             wrapped = fm.boundingRect(QRect(0, 0, max(40, room), 10_000), Qt.TextFlag.TextWordWrap, self.text)
             lines = min(MAX_LINES, max(2, round(wrapped.height() / max(1, fm.lineSpacing()))))
-        body = HEIGHT if lines == 1 else lines * fm.lineSpacing() + m.top() + m.bottom() + 6
+        extra = CARD_TOP + CARD_PAD if self.card else 0
+        body = HEIGHT + extra if lines == 1 else lines * fm.lineSpacing() + m.top() + m.bottom() + 6
         if not tick_beside:
-            body += self.tick.sizeHint().height() + self.grid.verticalSpacing()
+            body += self.tick.height() + self.grid.verticalSpacing()
         return lines, body, tick_beside
 
     def place(self) -> None:
         a = self.parentWidget()
         if a is None:
             return
-        w = max(40, a.width() - 2 * MARGIN)
+        out = MARGIN - CARD_PAD if self.card else MARGIN     # the card's own edge stays where the line's was
+        w = max(40, a.width() - 2 * out)
         lines, h, tick_beside = self._shape(w)
         self.label.setWordWrap(lines > 1)
         if tick_beside != self._tick_beside:
@@ -305,7 +338,7 @@ class HintLabel(QWidget):
                 self.grid.addWidget(self.label, 0, 0, 1, 2)
                 self.grid.addWidget(self.tick, 1, 0, 1, 2, Qt.AlignmentFlag.AlignRight)
         y = self.top if self.top is not None else max(0, a.height() - self.inset - h - MARGIN)
-        self.setGeometry(MARGIN, y, w, h)
+        self.setGeometry(out, y, w, h)
         self.raise_()
 
     @property
@@ -322,9 +355,11 @@ class HintLabel(QWidget):
         """Leave: a fade when motion allows it, else at once. Deleted after."""
         self._timer.stop()
         self.leaving = True
-        if self._effect is not None or not self.isVisible():
+        if self._effect is not None:
             return
-        if not motion.enabled() or motion.quiet(self):
+        # not on screen when its time ends (its page or its window was hidden meanwhile): it goes
+        # too, or it would be back with the page and never leave
+        if not self.isVisible() or not motion.enabled() or motion.quiet(self):
             self.hide()
             self.deleteLater()
             return
@@ -344,13 +379,29 @@ class HintLabel(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        r = HEIGHT / 2 if self.height() <= HEIGHT else 12.0  # a pill for one line, a card for more
-        path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), r, r)
-        p.fillPath(path, QColor(16, 18, 24, 205))  # dark over a picture ...
-        p.setPen(QPen(QColor(255, 255, 255, 56), 1.0))  # ... a thin light edge over the dark glass
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self.card:
+            card = self.card_rect()
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for i in range(1, CARD_PAD + 1):     # the cards' own shadow (chat_view.paint_panel)
+                p.setPen(QPen(QColor(0, 0, 0, int(46 * (1 - i / (CARD_PAD + 1)) ** 2)), 1.0))
+                p.drawRoundedRect(card.adjusted(-i + 0.5, -i + 2.5, i - 0.5, i + 1.5), tokens.R_MD + i, tokens.R_MD + i)
+            p.setPen(QPen(QColor(255, 255, 255, tokens.HAIR_HOVER_ALPHA), 1.0))
+            p.setBrush(QColor(tokens.PANEL))
+            p.drawRoundedRect(card.adjusted(0.5, 0.5, -0.5, -0.5), tokens.R_MD, tokens.R_MD)
+            p.translate(card.left(), card.top())
+        elif self.backing:
+            p.fillRect(self.rect(), QColor(self.backing))
+        if self.glass:   # over a picture: dark glass and a hairline, the corners of the app's cards
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), tokens.R_MD, tokens.R_MD)
+            p.fillPath(path, QColor(16, 18, 24, 215))
+            p.setPen(QPen(QColor(255, 255, 255, tokens.HAIR_HOVER_ALPHA), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        # Ombri, level with the first line of the words
+        first = min(int(self.card_rect().height()), HEIGHT)
+        p.drawPixmap(QRectF(8, (first - MARK_PX) / 2, MARK_PX, MARK_PX), self._mark, QRectF(self._mark.rect()))
         p.end()
 
 
@@ -380,7 +431,7 @@ class Hints:
         return self.store.should_show(hint_id)
 
     def show(self, hint_id: str, anchor: QWidget, lang: str, ms: int = SHOW_MS, inset: int = 0,
-             top: int | None = None, **keys) -> bool:
+             top: int | None = None, glass: bool = False, backing: str | None = None, **keys) -> bool:
         """The hint along the bottom of `anchor`, `inset` px above its edge
         (room for a credit line) - or with its top edge at `top` px of the
         anchor (right under a list's last row); `keys` fill `{ask}` / `{pad}`.
@@ -398,7 +449,7 @@ class Hints:
         if not text:
             return False
         self.hide_all()
-        label = HintLabel(anchor, hint_id, text, lang, self.store.dismiss, inset, top)
+        label = HintLabel(anchor, hint_id, text, lang, self.store.dismiss, inset, top, glass, backing)
         anchor.installEventFilter(_Follow(label))
         label.destroyed.connect(lambda *_: self._up.pop(hint_id, None))
         self._up[hint_id] = label

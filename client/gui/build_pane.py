@@ -49,23 +49,25 @@ import base64
 from PySide6.QtCore import QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+    QFrame, QGraphicsOpacityEffect, QHBoxLayout, QPushButton, QSizePolicy,
     QToolTip, QVBoxLayout, QWidget,
 )
 
 from client.build_assets import block_id, valid_shot
-from client.gui import anim_icons
+from client.gui.plain import PlainLabel, plain_tip
+from client.gui import anim_icons, motion
 from client.gui.shadow import BLUE, CORAL, MAGENTA
 from client.gui.ui_texts import ui
-from client.gui.widgets import ACCENT, TEXT, TEXT_2, TEXT_3, _label, line_icon
+from client.gui import themes, tokens
+from client.gui.widgets import ALERT, TEXT, TEXT_2, TEXT_3, _label, line_icon
 
 # Timing (ms). The orb's own family: the shadow's state changes settle in ~0.3 s.
-OPEN_MS = 700        # the drop swells 0-90, stretches 90-560, the content fades in 520-700
-CLOSE_MS = 660       # content fades out 0-140, shape pulls back 120-540, one breath to 660
-FACE_MS = 160        # Ombri's face melts into the drop as it forms (and comes back as it settles)
-FADE_MS = 240        # reduced motion: the plain fade, both ways
-LAYER_MS = 340       # a layer change ripples out from the grid's centre
-RIPPLE_MS = 760      # a voice command's ring from the small orb across the pane
+OPEN_MS = motion.MORPH_OPEN        # the drop swells 0-90, stretches 90-560, the content fades in 520-700
+CLOSE_MS = motion.MORPH_CLOSE      # content fades out 0-140, shape pulls back 120-540, one breath to 660
+FACE_MS = motion.MORPH_FACE        # Ombri's face melts into the drop as it forms (and comes back as it settles)
+FADE_MS = motion.PANE_FADE         # reduced motion: the plain fade, both ways
+LAYER_MS = motion.LAYER_RIPPLE     # a layer change ripples out from the grid's centre
+RIPPLE_MS = motion.PANE_RIPPLE     # a voice command's ring from the small orb across the pane
 FRAME_MS = 33        # ~30 fps, the orb's own rate
 SHIMMER_MS = 66      # the grid's caustic shimmer, ~15 fps: faint and slow, so it stays cheap
 
@@ -479,7 +481,7 @@ class LayerGrid(QWidget):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         name = self.cell_name(event.position())
         if name:
-            QToolTip.showText(event.globalPosition().toPoint(), name, self)
+            QToolTip.showText(event.globalPosition().toPoint(), plain_tip(name), self)
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
@@ -745,7 +747,7 @@ class _Shot(QWidget):
         p.end()
 
 
-class _ElideLabel(QLabel):
+class _ElideLabel(PlainLabel):
     """A label that shortens its text with an ellipsis instead of widening its
     row (the chips must never push the pane wider than the window)."""
 
@@ -758,7 +760,7 @@ class _ElideLabel(QLabel):
 
     def set_full(self, text: str) -> None:
         self._full = text
-        self.setToolTip(text)
+        self.setToolTip(plain_tip(text))
         self._elide()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -783,7 +785,7 @@ class _Chip(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 5, 14, 5)
         row.setSpacing(10)
-        self.swatch = QLabel()
+        self.swatch = PlainLabel()
         self.swatch.setFixedSize(_Assets.ICON_PX, _Assets.ICON_PX)
         self.swatch.setAlignment(Qt.AlignmentFlag.AlignCenter)  # the icon sits in the middle of its square, its own shape
         row.addWidget(self.swatch, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -792,6 +794,7 @@ class _Chip(QFrame):
         col = QVBoxLayout()
         col.setSpacing(0)
         self.here = _label(size=12, weight=600)
+        themes.styled(self.here, self._here_css)
         self.here.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.left = _label(size=11, color=TEXT_2)
         self.left.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -801,6 +804,9 @@ class _Chip(QFrame):
         self._color = QColor(TEXT_3)
         self._dim = False
         self.block = ""
+
+    def _here_css(self) -> str:
+        return f"font-size: 12px; font-weight: 600; color: {TEXT_3 if getattr(self, '_dim', False) else tokens.ACCENT};"
 
     def set_material(self, m: dict, color: QColor, lang: str) -> None:
         self._color = color
@@ -813,7 +819,7 @@ class _Chip(QFrame):
                           else ui(lang, "guide_left", left=left, total=total))
         self.refresh_icon()
         self.name.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {TEXT_3 if self._dim else TEXT};")
-        self.here.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {TEXT_3 if self._dim else ACCENT};")
+        self.here.setStyleSheet(self._here_css())
         self.left.setStyleSheet(f"font-size: 11px; color: {TEXT_3 if self._dim else TEXT_2};")
         self.update()
 
@@ -856,6 +862,8 @@ class _Chip(QFrame):
 
 class RoundButton(QPushButton):
     """A round glass button with a stroke icon (back / next / close)."""
+
+    ripple_shape = (2, None)
 
     def __init__(self, icon: str, size: int = 48) -> None:
         super().__init__()
@@ -956,6 +964,8 @@ class _RippleLayer(QWidget):
 
 class _BuildRow(QPushButton):
     """One build in the list page: its name and size, a glass row to click."""
+
+    ripple_shape = (0, 14)
 
     def __init__(self, build: dict, lang: str) -> None:
         super().__init__()

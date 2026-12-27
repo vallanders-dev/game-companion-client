@@ -21,12 +21,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+from client import unelevated
+from client.agent.hide_secrets import hide
 from client.anticheat_games import ANTICHEAT_EXE_STEMS
 from client.proc import NO_WINDOW, OWN_GAMES
 
 MAX_TEXT_READ = 4 * 1024 * 1024  # the end of a log or report read at most
 SUMMARY_LINES = 60
 SUMMARY_CHARS = 4000
+LINE_CHARS = 4000  # of one line, before it is scrubbed
 CLOSE_WAIT_S = 30
 
 # the user's folder runs to the next separator, spaces included ("C:\\Users\\John Smith\\...");
@@ -38,12 +41,24 @@ _USER_PATH_RES = (
     re.compile(r"(?i)(?<![\w.])/home/" + _SEG),
 )
 _SECRET_RES = (
+    # a JWT (a session token) wherever it sits, whatever names it: "eyJ" is base64 for '{"'
+    (re.compile(r"\beyJ[\w-]{4,}\.[\w-]+\.[\w-]*"), "<oculto>"),
+    # JSON: "accessToken": "..." - the quote after the word hid it from the rule below (audit, 2026-12-23)
+    (re.compile(r"""(?i)(["'][\w.-]*(?:token|password|passwd|secret|session[_-]?id)["']\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*')"""),
+     r'\1"<oculto>"'),
+    (re.compile(r"(?i)\b((?:access|refresh|id|client)[_ ]?token|password|passwd)\s*[:=]\s*\S+"), r"\1: <oculto>"),
+    # a server's login typed in chat (command_history.txt): the command stays, what follows it never leaves
+    # (the whole rest of the line: a quoted password too). The long names anywhere a command can start, the ones
+    # Brazilian servers use included; the short ones only at the start of a line, so "-cp /cp libs" keeps its end
+    (re.compile(r"(?im)(^|[\s\"'\[,])(/(?:login|logar|register|registrar|changepassword|changepass|unregister|senha|pin|authme))"
+                r"[ \t]+[^\r\n]+"), r"\1\2 <oculto>"),
+    (re.compile(r"(?im)^([ \t]*)(/(?:l|log|reg|cp|unreg))[ \t]+[^\r\n]+"), r"\1\2 <oculto>"),
     (re.compile(r"(?i)(--(?:accessToken|uuid|xuid|clientId|username)\s+)\S+"), r"\1<oculto>"),
     (re.compile(r"(?i)\b(session(?:\s*id)?|token|access[_ ]?token)\s*[:=]\s*\S+"), r"\1: <oculto>"),
     (re.compile(r"(?i)\bSetting user:\s*\S+"), "Setting user: <nome>"),
     (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<id>"),
     (re.compile(r"\b[0-9a-fA-F]{32}\b"), "<id>"),
-    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "<email>"),
+    (re.compile(r"[\w.+-]{1,64}@[\w-]{1,100}\.[\w.-]+"), "<email>"),  # bounded: a long unbroken run took minutes
 )
 _IP_RE = re.compile(r"(?<![\w.+-])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?![\w.+-])")
 
@@ -63,6 +78,7 @@ def scrub(text: str, names: set[str] | None = None, ips: bool = True) -> str:
         text = re.sub(r"(?i)(?<!\w)" + re.escape(name) + r"(?!\w)", "<nome>", text)
     for rx in _USER_PATH_RES:
         text = rx.sub("<pasta do usuário>", text)
+    text = hide(text)  # first: the rules below end a value at its first space
     for rx, repl in _SECRET_RES:
         text = rx.sub(repl, text)
     if ips:
@@ -216,8 +232,7 @@ def _game_env() -> dict[str, str]:
 
 
 def _spawn(argv: list[str], cwd: Path):
-    proc = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, env=_game_env())
+    proc = unelevated.popen(argv, cwd=str(cwd), env=_game_env(), creationflags=NO_WINDOW)  # never as administrator
     OWN_GAMES.add(proc.pid)
     return proc
 
@@ -290,9 +305,9 @@ def read_logs(root: Path, patterns: tuple[str, ...], names: set[str] | None = No
             continue
         if lines:
             now_ = time.time() if now is None else now
-            text = "\n".join(lines[-SUMMARY_LINES:])[-SUMMARY_CHARS:]
+            text = scrub("\n".join(ln[-LINE_CHARS:] for ln in lines[-SUMMARY_LINES:]), (names or set()) | windows_names())
             return {"found": True, "source": path.name, "minutes_ago": max(0, int((now_ - path.stat().st_mtime) // 60)),
-                    "text": scrub(text, (names or set()) | windows_names())}
+                    "text": text[-SUMMARY_CHARS:]}
     return {"found": False}
 
 
@@ -422,6 +437,11 @@ class PcPack:
     def clear_leftovers(self, launcher: bool = False) -> None:
         """Closes what is left of a crash (an error window), never the game itself. `launcher`: the game's launcher
         too, when a change (or its undo) touches a file that launcher keeps open."""
+
+    def covers(self, tool: str, args: dict, journal) -> bool:
+        """Whether the gamer's yes covers this change: one of `journal.binds` (the steps they accepted), or a repair
+        of what this journal already did. A game's pack says what a repair is; here, only a step of the same tool."""
+        return any(b.get("tool") == tool for b in journal.binds or [])
 
     def read(self, tool: str, root: Path, ctx: dict):
         check = ctx.get("running_check")

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from client.agent import pc_read
-from client.agent.journal import Refused
+from client.agent.journal import OLD_DIR, Refused
 from client.agent.pc_base import _scrub_value, scrub
 
 MAX_ENTRIES = 200
@@ -22,13 +22,14 @@ MAX_LINES = 200
 MAX_BYTES = 16 * 1024
 MAX_HITS = 50
 HIT_CHARS = 200
+LINE_CHARS = 4000  # of a line that matched, scrubbed whole and only then cut to HIT_CHARS
 SEARCH_SKIP_BYTES = 5 * 1024 * 1024
 SEARCH_S = 2.0
-SECRET_WORDS = ("token", "account", "session", "auth", "password", "passwd", "cookie", "credential", "secret")
+SECRET_WORDS = ("token", "account", "session", "auth", "password", "passwd", "cookie", "credential", "secret",
+                "entitlement")
 BINARY_EXT = {".jar", ".zip", ".dat", ".dat_old", ".mca", ".mcr", ".nbt", ".png", ".jpg", ".jpeg", ".ogg", ".exe",
               ".dll", ".so", ".class", ".gz", ".7z", ".rar", ".db", ".sqlite"}
-
-
+WORLD_COPIES = "mundos"  # = client/agent/changes.WORLD_COPY_DIR (eval/agent_tools_harness.py checks they agree)
 
 
 def _root(root) -> Path:
@@ -53,11 +54,11 @@ def _forbidden(root: Path, path: Path) -> str:
     """Why this path may not be read, or ""."""
     rel = path.relative_to(root)
     name = path.name.lower()
-    if path.name in pc_read.ACCOUNT_FILES or any(w in name for w in SECRET_WORDS):
+    if pc_read.is_account_file(path.name) or any(w in name for w in SECRET_WORDS):
         return "private"
-    parts = [x.lower() for x in rel.parts]
-    if parts and parts[0] == "saves" and path.is_file():
-        return "world"  # worlds: listing yes, reading no
+    parts = [x.lower().rstrip(". ") for x in rel.parts]
+    if path.is_file() and parts and (parts[0] == "saves" or parts[:2] == [OLD_DIR, WORLD_COPIES]):
+        return "world"  # worlds, and Ombri's copies of them (changes.copy_worlds): listing yes, reading no
     if path.suffix.lower() in BINARY_EXT:
         return "binary"
     return ""
@@ -162,7 +163,7 @@ def search_files(root, pattern: str, rel: str = ".", max_hits: int = MAX_HITS) -
         raise Refused("pattern", "empty or too long")
     max_hits = max(1, min(int(max_hits or MAX_HITS), MAX_HITS))
     t0 = time.perf_counter()
-    hits, cut, files = [], False, 0
+    hits, cut, files, names = [], False, 0, _names(r)
     walk = [base] if base.is_file() else None
     paths = walk if walk else (Path(dp) / fn for dp, _dns, fns in os.walk(base) for fn in fns)
     for path in paths:
@@ -181,13 +182,15 @@ def search_files(root, pattern: str, rel: str = ".", max_hits: int = MAX_HITS) -
         files += 1
         for n, line in enumerate(text.splitlines(), 1):
             if needle in line.lower():
-                hits.append({"path": _rel(r, real), "line": n, "text": line.strip()[:HIT_CHARS]})
+                shown = scrub(line.strip()[:LINE_CHARS], names)
+                if needle not in shown.lower():
+                    continue  # it matched only what is hidden: a hit would confirm a guessed password
+                hits.append({"path": _rel(r, real), "line": n, "text": shown[:HIT_CHARS]})
                 if len(hits) >= max_hits:
                     break
-    names = _names(r)
     out = {"ok": True, "tool": "search_files", "hits": hits, "files_read": files, "cut": cut,
            "seconds": round(time.perf_counter() - t0, 2)}
-    out["hits"] = [{**h, "path": scrub(h["path"], names, ips=False), "text": scrub(h["text"], names)} for h in hits]
+    out["hits"] = [{**h, "path": scrub(h["path"], names, ips=False)} for h in hits]
     return out
 
 

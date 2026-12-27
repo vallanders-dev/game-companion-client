@@ -6,8 +6,8 @@ inside the voice client). Until 2026-09-29 this was overlay_process.py and
 held only the in-game orb; stage 1 of the desktop UI added, to the approved
 mockup:
 
-  * the main window (client/gui/main_window.py) - shown at launch, hidden
-    to the tray by its minimize/close buttons;
+  * the main window (client/gui/main_window.py: the 0.3.0 frame) - shown at launch, hidden
+    to the tray by its close button;
   * the tray icon and its menu: Abrir Ombri, Pausar/Retomar, Configurações
     (opens the window on its settings view), Sair (Qt's own tray icon - the
     pystray one in client/tray.py is no longer used by the client);
@@ -24,11 +24,15 @@ stdin, JSON lines from the client:
   {"type": "append", "text": str}              (ignored - no text display)
   {"type": "game", "name": str|null}
   {"type": "usage", "count": int, "cap": int}
-  {"type": "conn", "state": "connecting|ok|offline"}
+  {"type": "conn", "state": "connecting|ok|offline", "name": "who is signed in (optional)"}
   {"type": "info", "lang": "pt|en|es", "voice": str, "keys": {"ask", "note", "pad"}}
   {"type": "paused", "on": bool}
+  {"type": "undo_offer", "on": bool}        the tray menu shows "Desfazer o último trabalho" (a Combo job of an
+                                            earlier run can still be undone); its click sends "agent_last"
   {"type": "notice", "kind": "admin|offline|update|announce|survey", "version"?, "text"?}
   {"type": "show"}
+  {"type": "news", "card": {id, game, action, title, body, try_text}, "image": base64|null}  # the news panel
+  {"type": "news_list", "items": [{id, title}]}  # Settings' Novidades card
   {"type": "features", "list": [str]}            # what the server can do ("notes", "recap")
   {"type": "notes", "items": [{id, game, note, created, source}], "error": str}
   {"type": "chat_question", "text": str, "game": str|null, "turn_id": str}   # the turn's question (turn_meta) - Chat view
@@ -57,7 +61,7 @@ diagnostic print goes to stderr, i.e. output/overlay.log):
           | "notes_list" | "notes_delete:<id>" | "recap_save:<id>" | "game_set:<name>" | "games_list"
           | "chat_send:{text, remember}" | "chat_mic" | "chat_confirm:yes|no"
           | "guide_state:<id>:<layer>[:list]" | "guide_open:<id>" | "guide_list:<game>"
-          | "pane_state:<json>" | "pane_hidden:fullscreen" | "mods_install:<i>" | "mods_cancel" | "agent:<action>:<task_id>" | "skin_save" | "rate:<turn_id>:<-1|0|1>"}
+          | "pane_state:<json>" | "pane_hidden:fullscreen" | "mods_install:<i>" | "mods_cancel" | "agent:<action>:<task_id>" | "agent_last" | "skin_save" | "rate:<turn_id>:<-1|0|1>"}
 ("settings" is no longer sent: since 2026-11-21 the settings are a panel of
 the main window; main.py still answers it for an older UI build.)
 Exits on stdin EOF, i.e. whenever the client exits.
@@ -79,10 +83,13 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget, QWidgetAction,
 )
 
+from client.gui.plain import PlainLabel
 from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY, ensure_fonts_loaded
-from client.gui.main_window import CHIP_TEXT, TEXT, TEXT_2, MainWindow, line_icon
-from client.gui.widgets import ACCENT, BG, CARD, COMBO_ARROW_QSS, CONTROL, TEXT_3, chevron_style
-from client.gui import indicator
+from client.gui.main_window import MainWindow
+from client.gui.widgets import CHIP_TEXT, TEXT, TEXT_2, line_icon
+from client.gui.widgets import ALERT, BG, CARD, COMBO_ARROW_QSS, CONTROL, TEXT_3, chevron_style
+from client.gui import appearance, indicator, motion, tokens
+from client.gui.game_front import GameFrontWatch
 from client.gui.orb import claim_taskbar_identity, sphere_image
 from client.gui.overlay import DARK_THEME, HudState, OverlayWindow
 from client.gui.game_pane import GamePane
@@ -92,7 +99,7 @@ from client import chat_history, links_store, skin_save, video_player
 
 STATES = {s.value: s for s in HudState}
 SHADOW_PAD = 14  # px around a notice for its soft shadow
-LISTEN_BLUE = "#5B7CFF"  # the palette's listening colour
+LISTEN_BLUE = tokens.BLUE  # the palette's listening colour
 NOTICE_SECONDS = 20
 RECAP_NOTICE_SECONDS = 90  # the game just closed: give the player time to see it (server keeps it 30 min)
 
@@ -109,7 +116,7 @@ TOAST_QSS = f"""
 QFrame#toast {{ background: {BG}; border: 1px solid rgba(255, 255, 255, 18); border-radius: 12px; }}
 QLabel {{ color: {TEXT}; font-family: "{BODY_FAMILY}"; background: transparent; }}
 QPushButton {{ height: 36px; border: none; border-radius: 8px; font-family: "{BODY_FAMILY}"; font-size: 13px; }}
-QPushButton#yes {{ background: {ACCENT}; color: #14161C; font-weight: 700; }}
+QPushButton#yes {{ background: {ALERT}; color: #14161C; font-weight: 700; }}
 QPushButton#yes:hover {{ background: #FF8062; }}
 QPushButton#no {{ background: {CONTROL}; color: {TEXT}; font-weight: 600; }}
 QPushButton#no:hover {{ background: #343946; }}
@@ -182,31 +189,31 @@ class Notice(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(SHADOW_PAD, SHADOW_PAD // 2, SHADOW_PAD, SHADOW_PAD + 4)
         lay.addWidget(frame)
-        col = QVBoxLayout(frame)
+        col = self._col = QVBoxLayout(frame)
         col.setContentsMargins(18, 16, 18, 18)
         col.setSpacing(8)
         head = QHBoxLayout()
         head.setSpacing(8)
-        dot = QLabel()
+        dot = PlainLabel()
         dot.setPixmap(QPixmap.fromImage(indicator.icon_image(40)).scaled(
             20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        app = QLabel("Ombri")
+        app = PlainLabel("Ombri")
         app.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {TEXT};")
         head.addWidget(dot)
         head.addWidget(app)
         head.addStretch(1)
         col.addLayout(head)
-        self.title = QLabel()
+        self.title = PlainLabel()
         self.title.setWordWrap(True)
         self.title.setStyleSheet("font-size: 16px; font-weight: 700;")
-        self.body = QLabel()
+        self.body = PlainLabel()
         self.body.setWordWrap(True)
         self.body.setStyleSheet(f"font-size: 13px; color: {TEXT_2};")
         col.addSpacing(2)
         col.addWidget(self.title)
         col.addWidget(self.body)
         # "Ouvindo..." while Ombri waits for a spoken answer (the game question)
-        self.listening = QLabel()
+        self.listening = PlainLabel()
         self.listening.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {LISTEN_BLUE};")
         self.listening.hide()
         col.addWidget(self.listening)
@@ -251,7 +258,12 @@ class Notice(QWidget):
         self.no.setText(no or "")
         self._on_yes = on_yes
         self._on_no = on_no
-        self.adjustSize()
+        # measured again from its own words: adjustSize() kept the last notice's height, and a longer text lost its first
+        # and last lines (2026-12-27)
+        for lay in (self._col, self.layout()):
+            lay.invalidate()
+            lay.activate()
+        self.resize(self.width(), max(self.layout().totalSizeHint().height(), self.layout().totalHeightForWidth(self.width())))
         geo = QApplication.primaryScreen().availableGeometry()
         self.move(QPoint(geo.right() - self.width() - 16 + SHADOW_PAD, geo.bottom() - self.height() - 16 + SHADOW_PAD))
         self.show()
@@ -286,9 +298,9 @@ class GamePicker(QWidget):
         col = QVBoxLayout(frame)
         col.setContentsMargins(16, 16, 16, 16)
         col.setSpacing(10)
-        self.title = QLabel()
+        self.title = PlainLabel()
         self.title.setStyleSheet("font-size: 15px; font-weight: 700;")
-        self.body = QLabel()
+        self.body = PlainLabel()
         self.body.setWordWrap(True)
         self.body.setStyleSheet(f"font-size: 13px; color: {CHIP_TEXT};")
         self.box = QComboBox()
@@ -367,15 +379,15 @@ class TrayHeader(QWidget):
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 10, 12, 8)
         row.setSpacing(10)
-        orb = QLabel()
+        orb = PlainLabel()
         orb.setPixmap(QPixmap.fromImage(indicator.icon_image(56)).scaled(
             28, 28, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
         row.addWidget(orb)
         col = QVBoxLayout()
         col.setSpacing(2)
-        name = QLabel("Ombri")
+        name = PlainLabel("Ombri")
         name.setStyleSheet(f'font-family: "{HEADING_FAMILY}"; font-size: 15px; font-weight: 600; color: {TEXT};')
-        self.status = QLabel()
+        self.status = PlainLabel()
         self.status.setStyleSheet(f'font-family: "{BODY_FAMILY}"; font-size: 12px; color: {TEXT_2};')
         col.addWidget(name)
         col.addWidget(self.status)
@@ -389,6 +401,7 @@ class Ui:
         self.start_in_tray = start_in_tray
         # `store_dir` is the pane's folder (pane.json, pin.*, hints.json) - a test gives a
         # scratch one; the window's hints count into the same hints.json as the pane's.
+        appearance.start(store_dir)   # the look the player kept ("Aparência"), before the window is made
         self.window = MainWindow(store_dir=store_dir)
         # The in-game orb comes back where the player left it (client/gui/pane_store.py).
         saved_orb = pane_store.load_layout(store_dir / pane_store.LAYOUT_NAME if store_dir else None)["orb"]
@@ -420,6 +433,10 @@ class Ui:
                                                          ensure_ascii=False)))
         self.window.chat_mic_requested.connect(lambda: _send("chat_mic"))
         self.window.chat_confirm_answered.connect(lambda yes: _send("chat_confirm:" + ("yes" if yes else "no")))
+        self.window.news_wanted.connect(lambda: _send("news_wanted"))
+        self.window.news_seen.connect(
+            lambda news_id, again: _send(("news_seen_again:" if again else "news_seen:") + news_id))
+        self.window.news_open_requested.connect(lambda news_id: _send("news_open:" + news_id))
         self.window.chat.mods_answered.connect(_send)  # "mods_install:<i>" / "mods_cancel"
         self.window.chat.agent_answered.connect(_send)  # "agent:<yes|only_mods|no|cancel|undo>:<task_id>"
         self.window.chat.skin_save_requested.connect(lambda: _send("skin_save"))
@@ -487,6 +504,11 @@ class Ui:
         self.menu.addSeparator()
         self.a_open = QAction(line_icon("window"), "", self.menu)
         self.a_game = QAction(line_icon("screen"), "", self.menu)
+        # "Desfazer o último trabalho": only while a Combo job of an earlier run can still be undone (the app says
+        # when, {"type": "undo_offer"}); its click opens the chat, where the app puts that job's small card
+        self.a_undo = QAction("", self.menu)
+        self.a_undo.setVisible(False)
+        self.a_undo.triggered.connect(self._undo_last)
         self.a_pause = QAction(line_icon("pause"), "", self.menu)
         self.a_settings = QAction(line_icon("gear"), "", self.menu)
         self.a_quit = QAction(line_icon("power"), "", self.menu)
@@ -495,8 +517,8 @@ class Ui:
         self.a_pause.triggered.connect(lambda: _send("resume" if self.paused else "pause"))
         self.a_settings.triggered.connect(self.open_settings)
         self.a_quit.triggered.connect(lambda: _send("quit"))
-        for a in (self.a_open, self.a_game, self.a_pause, self.a_settings):
-            self.menu.addAction(a)
+        for a in (self.a_open, self.a_game, self.a_pause, self.a_settings, self.a_undo):  # last: showing or hiding
+            self.menu.addAction(a)                                                         # it moves no other entry
         self.menu.addSeparator()
         self.menu.addAction(self.a_quit)
         self.tray.setContextMenu(self.menu)
@@ -575,6 +597,13 @@ class Ui:
         if card.get("url"):
             self.window.chat.set_links(links_store.add([card], self.window.game, self.links_path))
 
+    def _undo_last(self) -> None:
+        """The tray's "Desfazer o último trabalho": Ombri's window with the chat open, then the app shows the job's
+        card there. Nothing is undone by this click: Desfazer is the card's button."""
+        self.window.show_and_raise()
+        self.window.open_chat()
+        _send("agent_last")
+
     def _texts(self) -> None:
         L = self.window.lang
         self.a_open.setText(ui(L, "tray_open"))
@@ -582,6 +611,7 @@ class Ui:
         self.a_pause.setText(ui(L, "tray_resume" if self.paused else "tray_pause"))
         self.a_pause.setIcon(line_icon("play" if self.paused else "pause"))
         self.a_settings.setText(ui(L, "tray_settings"))
+        self.a_undo.setText(ui(L, "tray_undo_last"))
         self.a_quit.setText(ui(L, "tray_quit"))
         status = ui(L, f"conn_{self.window.conn}")
         if self.window.game:
@@ -663,6 +693,8 @@ class Ui:
             self.window.set_usage(count, cap)
         elif kind == "conn":
             self.window.set_connection(str(msg.get("state", "ok")))
+            if msg.get("name"):
+                self.window.set_account(str(msg["name"]))
             self._texts()
         elif kind == "info":
             self.window.set_info(str(msg.get("lang", "pt")), str(msg.get("voice", "")), msg.get("keys") or {})
@@ -676,6 +708,18 @@ class Ui:
             self._notice(str(msg.get("kind", "")), msg)
         elif kind == "show":
             self.window.show_and_raise()
+        elif kind == "news":
+            import base64
+            import binascii
+
+            card = msg.get("card") if isinstance(msg.get("card"), dict) else {}
+            try:
+                image = base64.b64decode(msg["image"], validate=True) if isinstance(msg.get("image"), str) else None
+            except (binascii.Error, ValueError):
+                image = None
+            self.window.show_news(card, image)
+        elif kind == "news_list":
+            self.window.settings.set_news(msg.get("items") if isinstance(msg.get("items"), list) else [])
         elif kind == "features":
             from client.config import load_combo
             self.window.set_features(msg.get("list") or [])
@@ -732,6 +776,8 @@ class Ui:
         elif kind == "remind":
             if msg.get("text"):
                 self._tray_message(str(msg["text"]), 10000)
+        elif kind == "undo_offer":
+            self.a_undo.setVisible(msg.get("on") is True)
         elif kind == "agent_card":
             if isinstance(msg.get("card"), dict):
                 self.window.chat.agent_card(msg["card"])
@@ -820,8 +866,7 @@ class Ui:
 
             def open_advanced() -> None:
                 self.window.show_and_raise()
-                self.window.open_settings()
-                self.window.settings.show_advanced()
+                self.window.show_advanced_settings()
             self.notice.pop(ui(L, f"own_key_title_{cat}"), ui(L, "own_key_body", why=why[:1].upper() + why[1:]),
                             ui(L, "own_key_open"), ui(L, "own_key_ok"), on_yes=open_advanced, seconds=20)
 
@@ -842,6 +887,10 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)  # hiding the window to the tray must not end the UI
     ensure_fonts_loaded()
     ui_state = Ui(app, start_in_tray="--tray" in sys.argv[1:])
+    # nothing in these windows animates while a game is in front: motion.quiet() asks this
+    game_front = GameFrontWatch()
+    motion.set_game_in_front_probe(game_front.in_front)
+    game_front.start()
     bridge = _Bridge()
     bridge.message.connect(ui_state.handle)
     # exit(), not quit(): Qt 6's quit() first asks every window to close,

@@ -10,6 +10,7 @@ import math
 from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 
+from client.gui import motion
 from client.gui.orb import SPEAK_STATES, _alpha, state_color
 
 _ORBIT_BALLS = 6
@@ -44,7 +45,7 @@ def draw_speaking_orbits(painter: QPainter, center: QPointF, radius: float, colo
     for ball in range(_ORBIT_BALLS):
         tilt = ball * math.pi / _ORBIT_BALLS
         a = radius * _ORBIT_REACH * (0.90 + 0.10 * ((ball * 2) % 3) / 2) * (0.82 + 0.18 * strength)
-        turns = t / (2.3 + 0.28 * ((ball * 5) % _ORBIT_BALLS)) + ball * 0.37
+        turns = t / (motion.ATOM_LAP + motion.ATOM_LAP_STEP * ((ball * 5) % _ORBIT_BALLS)) + ball * 0.37
         lap = math.floor(turns)
         u = turns - lap
         blend = u * u * (3 - 2 * u)  # the shape eases into the next lap's, with no jump

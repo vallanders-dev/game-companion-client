@@ -11,37 +11,21 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QLabel
 
-from client.gui import anim_icons
-from client.gui.fonts import BODY_FAMILY, HEADING_FAMILY
+from client.gui.plain import PlainLabel
+from client.gui import anim_icons, tokens
+from client.gui.fonts import BODY_FAMILY, CHAT_PX, HEADING_FAMILY
+# The palette, spacing and radii live in client/gui/tokens.py since 2026-12-23 (one source);
+# they are still exported from here, where every view has always taken them.
+from client.gui.tokens import (  # noqa: F401
+    BAR, BG, CARD, CHAT_BG, CHIP_TEXT, CONTROL, CREAM, GRAD, HAIRLINE, HAIRLINE_HI, KEEP_BLUE, MAGENTA, MARK_DISC,
+    PANEL, R_LG, R_MD, R_PILL, R_SM, RUN_PILL, S1, S2, S3, S4, S5, S6, TEXT, TEXT_2, TEXT_3,
+)
 
-WINDOW_W, WINDOW_H = 440, 780
 RADIUS = 12
 
-BG = "#111318"
-BAR = "#0C0E12"
-CARD = "#1A1D24"
-CONTROL = "#2A2E38"
-TEXT = "#E7E9ED"
-TEXT_2 = "#A3A8B3"
-TEXT_3 = "#8A919E"
-CHIP_TEXT = "#C9CDD4"
-ACCENT = "#FF6B4A"
-OK_GREEN = "#5B7CFF"    # connected: the palette's blue (2026-11-19, was green)
-WARN_AMBER = "#FF6B4A"  # offline: coral (was amber)
-
-# -- painting.md §0 tokens (2026-12-02): take values from these, not literals ------------
-S1, S2, S3, S4, S5, S6 = 4, 8, 12, 16, 24, 32          # spacing: one scale, nothing off it
-R_SM, R_MD, R_LG, R_PILL = 8, 12, 16, 999               # radii
-CHAT_BG = "#0E0F13"
-PANEL = "#16181E"
-HAIRLINE = "rgba(255,255,255,0.07)"
-HAIRLINE_HI = "rgba(255,255,255,0.13)"                  # hover
-CREAM = "#F3E9D7"                                       # markers on dark (volume grid)
-MAGENTA = "#E25DD0"                                     # thinking
-MARK_DISC = "#14161C"                                   # Ombri's mark, the run pill's ink
-GRAD = ("#FF8A5C", "#FF6B4A", "#E2503A")                # the site's --grad
-RUN_PILL = "#E7E9ED"                                    # the plan card's "Salvar"
-KEEP_BLUE = "#2F6BFF"                                   # the plan card's "Manter"
+ALERT = tokens.ALERT   # failed, an error: never the theme's. The theme's colour is tokens.ACCENT, read when used
+OK_GREEN = tokens.BLUE      # connected: the palette's blue (2026-11-19, was green)
+WARN_AMBER = tokens.CORAL   # offline: coral (was amber)
 
 
 def mix(a: str, b: str, k: float):
@@ -53,15 +37,11 @@ def mix(a: str, b: str, k: float):
               round(ca.blue() + (cb.blue() - ca.blue()) * k))
 
 QSS = f"""
-QWidget#root {{ background: {BG}; border-radius: {RADIUS}px; }}
-QWidget#titlebar {{ background: {BAR}; border-top-left-radius: {RADIUS}px; border-top-right-radius: {RADIUS}px; }}
 QLabel {{ color: {TEXT}; font-family: "{BODY_FAMILY}"; background: transparent; }}
+QPushButton {{ font-family: "{BODY_FAMILY}"; }}
 QFrame#card {{ background: {CARD}; border-radius: 10px; }}
-QFrame#chip {{ background: {CARD}; border-radius: 13px; }}
 QLabel#caps {{ color: {TEXT_3}; font-size: 11px; font-weight: 700; }}
 QLabel#sub {{ color: {TEXT_2}; font-size: 13px; }}
-QLabel#keycap {{ background: {CONTROL}; border-radius: 6px; border-bottom: 2px solid #0B0C10;
-                 font-family: "{HEADING_FAMILY}"; font-weight: 600; font-size: 14px; padding: 3px 10px; }}
 QPushButton#winbtn {{ background: transparent; border: none; border-radius: 6px; }}
 QPushButton#winbtn:hover {{ background: #1F232B; }}
 QPushButton#btn {{ background: {CONTROL}; color: {TEXT}; border: none; border-radius: 8px;
@@ -80,30 +60,28 @@ QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.10); border-radius
 QScrollBar::handle:vertical:hover {{ background: rgba(255,255,255,0.22); }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QProgressBar {{ background: {CONTROL}; border: none; border-radius: 3px; }}
-QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
 QWidget#nav {{ background: {BAR}; }}
 QPushButton#navbtn {{ background: transparent; color: {TEXT_2}; border: none; border-radius: 8px;
                       font-family: "{BODY_FAMILY}"; font-size: 13px; font-weight: 600; padding: 0 10px; }}
 QPushButton#navbtn:hover {{ color: {TEXT}; background: #15181F; }}
 QPushButton#navbtn:checked {{ background: {CARD}; color: {TEXT}; }}
-QPushButton#primary {{ background: {ACCENT}; color: #14161C; border: none; border-radius: 8px;
+QPushButton#primary {{ background: {tokens.CORAL}; color: #14161C; border: none; border-radius: 8px;
                        font-family: "{BODY_FAMILY}"; font-size: 14px; font-weight: 700; padding: 0 18px; }}
 QPushButton#primary:hover {{ background: #FF8062; }}
 QPushButton#primary:disabled {{ background: {CONTROL}; color: {TEXT_3}; }}
 QLineEdit, QComboBox {{ background: {CONTROL}; color: {TEXT}; border: 1px solid #343946; border-radius: 8px;
                         padding: 7px 10px; font-family: "{BODY_FAMILY}"; font-size: 14px;
-                        selection-background-color: {ACCENT}; }}
-QLineEdit:focus, QComboBox:focus {{ border: 1px solid {ACCENT}; }}
+                        selection-background-color: {tokens.CORAL}; }}
+QLineEdit:focus, QComboBox:focus {{ border: 1px solid {tokens.CORAL}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox QAbstractItemView {{ background: {CARD}; color: {TEXT}; border: 1px solid #343946;
-                               selection-background-color: {ACCENT}; selection-color: #14161C; outline: 0; }}
+                               selection-background-color: {tokens.CORAL}; selection-color: #14161C; outline: 0; }}
 QCheckBox {{ color: {TEXT}; spacing: 10px; font-family: "{BODY_FAMILY}"; font-size: 14px; }}
 QCheckBox:disabled {{ color: {TEXT_3}; }}
 QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 5px; border: 1px solid #3A3F4B; background: {CONTROL}; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border: 1px solid {ACCENT}; }}
+QCheckBox::indicator:checked {{ background: {tokens.CORAL}; border: 1px solid {tokens.CORAL}; }}
 QSlider::groove:horizontal {{ height: 4px; background: {CONTROL}; border-radius: 2px; }}
-QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {tokens.CORAL}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {TEXT}; width: 14px; margin: -6px 0; border-radius: 7px; }}
 QSlider::sub-page:horizontal:disabled {{ background: #3A3F4B; }}
 QSlider::handle:horizontal:disabled {{ background: #4A4F5B; }}
@@ -123,7 +101,7 @@ QPushButton#chatchip {{ background: #16181E; color: {CHIP_TEXT}; border: 1px sol
 QPushButton#chatchip:hover {{ background: #1F232B; border: 1px solid rgba(255,255,255,0.14); }}
 QPushButton#chatchip:checked {{ background: {OK_GREEN}; color: #14161C; border: 1px solid {OK_GREEN}; }}
 QPlainTextEdit#chatedit {{ background: transparent; color: {TEXT}; border: none; font-family: "{BODY_FAMILY}";
-                           font-size: 14px; selection-background-color: {ACCENT}; }}
+                           font-size: {CHAT_PX}px; selection-background-color: {tokens.CORAL}; }}
 QLineEdit#chatsearch, QComboBox#chatcombo {{ background: #16181E; border: 1px solid rgba(255,255,255,0.08);
                                              font-size: 13px; padding: 6px 10px; }}
 QLineEdit#chatsearch:focus, QComboBox#chatcombo:focus {{ border: 1px solid rgba(255,107,74,0.55); }}
@@ -144,8 +122,11 @@ QPushButton#newpill:hover {{ background: #343946; }}
 
 
 def _label(text: str = "", name: str | None = None, size: int | None = None, weight: int | None = None,
-           color: str | None = None, heading: bool = False) -> QLabel:
-    lab = QLabel(text)
+           color: str | None = None, heading: bool = False, rich: bool = False) -> QLabel:
+    """`rich`: the text is markup, and whatever came from outside in it is already escaped."""
+    lab = PlainLabel(text)
+    if rich:
+        lab.setTextFormat(Qt.TextFormat.RichText)
     if name:
         lab.setObjectName(name)
     style = []
@@ -170,6 +151,27 @@ def _card() -> QFrame:
     frame = QFrame()
     frame.setObjectName("card")
     return frame
+
+
+def initial_icon(name: str, size: int = 20) -> QIcon:
+    """Who is signed in, as the reference apps show it: the name's first letter on a quiet disc."""
+    letter = next((c for c in name if c.isalnum()), "?").upper()
+    pm = QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(CONTROL))
+    p.drawEllipse(QRectF(0, 0, size, size))
+    font = QFont(BODY_FAMILY)
+    font.setPixelSize(11)
+    font.setWeight(QFont.Weight.DemiBold)
+    p.setFont(font)
+    p.setPen(QColor(TEXT))
+    p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, letter)
+    p.end()
+    return QIcon(pm)
 
 
 def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) -> QIcon:
@@ -219,6 +221,9 @@ def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) 
     elif kind == "screen":
         p.drawRoundedRect(QRectF(2, 3.2, 12, 8.8), 1.2, 1.2)
         p.drawLine(QPointF(5.6, 14), QPointF(10.4, 14))
+    elif kind == "user":   # a head and shoulders: the account
+        p.drawEllipse(QPointF(8, 5.6), 2.6, 2.6)
+        p.drawArc(QRectF(3, 9.6, 10, 9), 0, 180 * 16)
     elif kind == "shield":
         path = QPainterPath(QPointF(8, 2))
         path.lineTo(12.8, 4)
@@ -352,14 +357,6 @@ def line_icon(kind: str, color: str = TEXT, size: int = 16, frame: float = 0.0) 
     return QIcon(pm)
 
 
-def animate_on_hover(button, kind: str, color: str, size: int) -> anim_icons.HoverPlayer:
-    """Give a QPushButton `kind`'s icon, animated once each time the pointer
-    enters it (and still otherwise)."""
-    player = anim_icons.HoverPlayer(button, kind, lambda: button.setIcon(line_icon(kind, color, size, player.frame)))
-    button.setIcon(line_icon(kind, color, size))
-    return player
-
-
 # ---------------------------------------------------------------- the chevron (owner, 2026-12-03)
 # One arrow for the whole app instead of the platform's triangles and the "▾ ▸" glyphs:
 # a short rounded stroke in the site's coral gradient.
@@ -369,7 +366,9 @@ _CHEVRON_POINTS = {"down": ((-1, -0.5), (0, 0.5), (1, -0.5)), "up": ((-1, 0.5), 
 
 def paint_chevron(p: QPainter, center: QPointF, size: float, direction: str = "down", color: str | None = None,
                   width: float | None = None) -> None:
-    """A chevron `size` px wide, centred on `center`. No color: the coral gradient."""
+    """A chevron `size` px wide, centred on `center`. No color: the grey of secondary words. An arrow is quiet,
+    never the accent (Harry, 2026-12-24, after the Inspora cards' small arrows)."""
+    color = color or TEXT_2
     from PySide6.QtGui import QLinearGradient
     half = size / 2.0
     pts = [QPointF(center.x() + x * half * 0.9, center.y() + y * half * 0.9) for x, y in _CHEVRON_POINTS[direction]]
@@ -454,3 +453,22 @@ def chevron_style():
 
 
 QSS += COMBO_ARROW_QSS  # every window styled with QSS gets the chevron in its combo boxes
+_QSS_OMBRI = QSS
+CARD_ALPHA = 0.86   # a card over a theme's background: dark glass, its words stay easy to read
+
+
+def rgba(color: str, alpha: float) -> str:
+    """`color` at `alpha` (0..1), for a style sheet."""
+    c = QColor(color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{alpha})"
+
+
+def qss() -> str:
+    """The window's style sheet in the theme's colours now (client/gui/themes.py): `QSS` is written above in
+    Ombri's own coral, and a theme's accent takes its place, in the solid colour and in the faint ones."""
+    from client.gui import themes
+    a = QColor(tokens.ACCENT)
+    sheet = _QSS_OMBRI.replace(tokens.CORAL, tokens.ACCENT).replace("rgba(255,107,74,", f"rgba({a.red()},{a.green()},{a.blue()},")
+    if themes.current().family != "plain":   # over a theme's background (backdrop.py): the page is clear, a card is dark glass
+        sheet += "QWidget#chatroot { background: transparent; }\n"
+    return sheet

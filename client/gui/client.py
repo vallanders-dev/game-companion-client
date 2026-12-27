@@ -161,9 +161,10 @@ class HudClient:
     def usage(self, count: int, cap: int) -> None:
         self._send({"type": "usage", "count": count, "cap": cap})
 
-    def connection(self, state: str) -> None:
-        """"connecting" | "ok" | "offline"."""
-        self._send({"type": "conn", "state": state})
+    def connection(self, state: str, name: str = "") -> None:
+        """"connecting" | "ok" | "offline". `name`: who the server says is signed in, for the
+        account's row in the window; shown, never written to disk."""
+        self._send({"type": "conn", "state": state, **({"name": name} if name else {})})
 
     def info(self, lang: str, voice: str, keys: dict) -> None:
         """UI language, the voice's label and the hotkeys ({"ask", "note", "pad"})."""
@@ -180,6 +181,14 @@ class HudClient:
 
     def show(self) -> None:
         self._send({"type": "show"})
+
+    def news(self, card: dict, image_b64: str | None) -> None:
+        """One announcement for the window's news panel (client/news.py `card()`), its image or None."""
+        self._send({"type": "news", "card": card, "image": image_b64})
+
+    def news_list(self, items: list) -> None:
+        """Settings' Novidades card: [{id, title}]."""
+        self._send({"type": "news_list", "items": items})
 
     def features(self, features) -> None:
         """What the server can do (auth_ok.features): "notes" turns the
@@ -326,6 +335,11 @@ class HudClient:
         if buttons:
             msg["buttons"] = [str(b)[:30] for b in buttons[:2]]
         self._send(msg)
+
+    def undo_offer(self, on: bool) -> None:
+        """Whether the tray menu shows "Desfazer o último trabalho" (client/agent_session.py undo_offer): a Combo job
+        of an earlier run can still be undone. Its click comes back as "agent_last"."""
+        self._send({"type": "undo_offer", "on": bool(on)})
 
     def agent_card(self, card: dict) -> None:
         """A level-3 agent task's card, whole (client/agent_session.py CardModel.snapshot()): the UI redraws

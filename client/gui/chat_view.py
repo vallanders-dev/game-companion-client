@@ -20,8 +20,8 @@ A turn's life:
      question fills in when `turn_meta` arrives (`add_question`).
   2. the thinking row: the mini mascot in its thinking pose with a circling
      arc, a shimmering stage label that only says what is really happening
-     (screen / pensando / pesquisando, the server's own turn states) and three
-     step dots.
+     (screen / pensando / pesquisando, the server's own turn states). Its
+     three step dots went on 2026-12-23: the label already says the stage.
   3. `append_answer` pieces stream in, each fading in; then cards
      (`set_cards`), one after another.
 
@@ -44,22 +44,26 @@ import webbrowser
 from datetime import date, datetime
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
     QPixmap,
 )
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
+    QAbstractButton,
+    QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
     QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from client.gui.plain import PlainLabel, plain_tip
 from client.gui import hints as hints_mod, motion
-from client.gui.fonts import BODY_FAMILY
-from client.gui.ui_texts import ui
+from client.gui.fonts import BODY_FAMILY, CHAT_PX
+from client.gui.ui_texts import MODE_NAME, ui
 from client.gui import anim_icons
 from client.gui.build_card import BuildCard
-from client.gui.widgets import ACCENT, CONTROL, CREAM, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon, mix, set_chevron
+from client.gui import themes, tokens
+from client.gui.working import WorkingLine
+from client.gui.widgets import ALERT, CARD_ALPHA, CONTROL, CREAM, OK_GREEN, TEXT, TEXT_2, TEXT_3, _label, line_icon, mix, set_chevron
 
 MAX_TURNS = 200
 MAX_CARDS_PER_TURN = 6
@@ -69,14 +73,14 @@ CARD_KINDS = ("video", "link", "image")
 MESSAGE_MAX = 500        # characters a typed message may have (docs/chat_redesign.md)
 CHAT_W = 460             # the panel's width beside the 440 px home column
 
-CHAT_BG = "#0E0F13"
-PANEL = "#16181E"
+CHAT_BG = tokens.CHAT_BG
+PANEL = tokens.PANEL
 SIDE = 16                # the chat's side margins (painting.md §7)
 TURN_GAP = 24            # between turns
-PANEL_HOVER = "#1A1D24"
-HAIR = QColor(255, 255, 255, 18)
-HAIR_HOVER = QColor(255, 255, 255, 34)
-MAGENTA = "#E25DD0"
+PANEL_HOVER = tokens.CARD
+HAIR = QColor(255, 255, 255, tokens.HAIR_ALPHA)
+HAIR_HOVER = QColor(255, 255, 255, tokens.HAIR_HOVER_ALPHA)
+MAGENTA = tokens.MAGENTA
 PANEL_RADIUS = 12
 SHADOW_PAD = 6           # room around a panel for its own soft shadow
 
@@ -160,6 +164,12 @@ def paint_panel(p: QPainter, rect: QRectF, *, fill: str = PANEL, hair: QColor = 
     p.setPen(QPen(hair, 1.0))
     p.setBrush(QColor(fill))
     p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+
+
+def card_shadow() -> float:
+    """How much of its shadow a card at rest has: none in Ombri's own themes (the window as it was), all of it
+    over a theme's background, where every card and box floats over the place (Harry, 2026-12-24)."""
+    return 0.0 if themes.current().family == "plain" else 1.0
 
 
 def paint_glow(p: QPainter, rect: QRectF, level: float, radius: float = PANEL_RADIUS) -> None:
@@ -247,7 +257,8 @@ class Panel(QFrame):
             fill = QColor(int(fill.red() + (hov.red() - fill.red()) * self._lift),
                           int(fill.green() + (hov.green() - fill.green()) * self._lift),
                           int(fill.blue() + (hov.blue() - fill.blue()) * self._lift))
-        paint_panel(p, rect, fill=fill.name(), hair=hair, radius=self._radius, shadow=self._lift)  # shadow on hover only
+        # the shadow: on hover only in Ombri's own themes; over a theme's background every card has it (Harry, 2026-12-24)
+        paint_panel(p, rect, fill=fill.name(), hair=hair, radius=self._radius, shadow=max(self._lift, card_shadow()))
         p.end()
 
 
@@ -260,7 +271,7 @@ class MiniOmbri(QWidget):
     while it thinks and the window is on screen (motion.quiet)."""
 
     DISC = QColor("#14161C")
-    TURN_S = 1.6
+    TURN_S = motion.LOOP_RING
 
     def __init__(self, size: int = 22) -> None:
         super().__init__()
@@ -300,7 +311,7 @@ class MiniOmbri(QWidget):
         p.setBrush(self.DISC)
         p.drawEllipse(c, r, r)
         grad = QConicalGradient(c, self._angle)
-        for stop, col in ((0.0, OK_GREEN), (0.33, MAGENTA), (0.66, ACCENT), (1.0, OK_GREEN)):
+        for stop, col in ((0.0, OK_GREEN), (0.33, MAGENTA), (0.66, tokens.CORAL), (1.0, OK_GREEN)):
             grad.setColorAt(stop, QColor(col))
         p.setPen(QPen(QBrush(grad), 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -308,91 +319,9 @@ class MiniOmbri(QWidget):
         p.end()
 
 
-class ShimmerLabel(QWidget):
-    """A one-line label whose text a soft light sweeps across (the stage of a
-    turn: "Pensando…"). `shimmer=False` paints it still (the time, later)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.text = ""
-        self.shimmer = False
-        self.color = QColor(TEXT_3)
-        self._t0 = time.monotonic()
-        self._font = QFont(BODY_FAMILY)
-        self._font.setPixelSize(12)
-        self.setFixedHeight(16)
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        self._fade = 1.0
-
-    def set_text(self, text: str, shimmer: bool) -> None:
-        if text != self.text:
-            self._fade = 0.0
-            motion.tween(self, 0.0, 1.0, motion.SMALL, self._set_fade)
-        self.text = text
-        self.shimmer = shimmer
-        if shimmer and not self._timer.isActive():
-            self._timer.start(16)
-        elif not shimmer:
-            self._timer.stop()
-        self.setMinimumWidth(QFontMetrics(self._font).horizontalAdvance(text) + 4)
-        self.update()
-
-    def _set_fade(self, v: float) -> None:
-        self._fade = v
-        self.update()
-
-    def _tick(self) -> None:
-        if not motion.quiet(self):
-            self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.setFont(self._font)
-        p.setOpacity(self._fade)
-        if self.shimmer and motion.enabled():
-            w = max(1, self.width())
-            x = ((time.monotonic() - self._t0) / 1.8 % 1.0) * (w * 2.2) - w * 0.6
-            grad = QLinearGradient(QPointF(x - 40, 0), QPointF(x + 40, 0))
-            grad.setColorAt(0.0, QColor(TEXT_3))
-            grad.setColorAt(0.5, QColor("#F2F3F5"))
-            grad.setColorAt(1.0, QColor(TEXT_3))
-            p.setPen(QPen(QBrush(grad), 1))
-        else:
-            p.setPen(self.color)
-        p.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text)
-        p.end()
-
-
-class StepDots(QWidget):
-    """Three dots for a turn's stages: the current one magenta, done ones blue."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setFixedSize(30, 10)
-        self.step = 0
-        self.done = False
-        self.hidden_away = False
-
-    def set_step(self, step: int, done: bool = False) -> None:
-        self.step, self.done = step, done
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        for i in range(3):
-            if self.done or i < self.step:
-                col = QColor(OK_GREEN)
-            elif i == self.step:
-                col = QColor(MAGENTA)
-            else:
-                col = QColor("#3A3F4B")
-            p.setBrush(col)
-            p.drawEllipse(QPointF(4 + i * 10, 5), 3, 3)
-        p.end()
+# The light crossing a line of text lives in client/gui/working.py since 2026-12-23: it is the
+# app's one "working" look, used outside the chat too. The chat still calls it ShimmerLabel.
+ShimmerLabel = WorkingLine
 
 
 class IconButton(QPushButton):
@@ -504,9 +433,9 @@ class ChatCard(Panel):
         self.kind: str = card["kind"]
         if self.url:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip(f"{ui(lang, 'chat_card_open')}\n{self.url}")
+            self.setToolTip(plain_tip(f"{ui(lang, 'chat_card_open')}\n{self.url}"))
         else:
-            self.setToolTip(card["title"])
+            self.setToolTip(plain_tip(card["title"]))
         self.setFixedHeight(70 + SHADOW_PAD * 2)  # two title lines + the site line (64 cut them, 2026-12-09)
         row = QHBoxLayout(self)
         row.setContentsMargins(SHADOW_PAD + 10, SHADOW_PAD + 2, SHADOW_PAD + 12, SHADOW_PAD + 2)  # room for 2 title lines
@@ -515,7 +444,7 @@ class ChatCard(Panel):
         self.thumb.setObjectName("thumb")
         self.thumb.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.thumb.setFixedSize(40, 40)
-        icon = QLabel(self.thumb)
+        icon = PlainLabel(parent=self.thumb)
         if thumb is not None and not thumb.isNull():
             # the picture itself (the in-game pane's mirror), cropped to the square, rounded
             side = min(thumb.width(), thumb.height())
@@ -536,7 +465,7 @@ class ChatCard(Panel):
             icon.setGeometry(0, 0, 40, 40)
             self.thumb.setStyleSheet("background: transparent;")
         else:
-            color = ACCENT if self.kind == "video" else OK_GREEN
+            color = tokens.CORAL if self.kind == "video" else OK_GREEN
             icon.setPixmap(line_icon("play" if self.kind == "video" else self.kind, color, 20).pixmap(20, 20))
             icon.setGeometry(10, 10, 20, 20)
         row.addWidget(self.thumb, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -572,7 +501,7 @@ class ChatCard(Panel):
             pane.clicked.connect(lambda *_: handler(self.url, self.card["title"]))
             row.addWidget(pane, 0, Qt.AlignmentFlag.AlignVCenter)
         if self.url:
-            ext = QLabel()
+            ext = PlainLabel()
             ext.setPixmap(line_icon("link", TEXT_3, 14).pixmap(14, 14))
             row.addWidget(ext, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -598,27 +527,39 @@ def _is_youtube_video(url: str) -> bool:
 
 # ---------------------------------------------------------------------- one turn
 BUBBLE_MAX = 0.78   # the question bubble's widest, a share of the turn (painting.md §7)
-ACTIONS_MS = 120    # the hover actions' fade
+ACTIONS_MS = motion.FAST    # the hover actions' fade
 
 
 class QuestionBubble(QFrame):
     """The player's question: a right-aligned bubble in CONTROL, radius 16
-    with the bottom-right corner at 4, padding 10 x 14, 14 px text."""
+    with the bottom-right corner at 4, padding 10 x 14, the chat's text size."""
 
     def __init__(self) -> None:
         super().__init__()
-        box = QVBoxLayout(self)
-        box.setContentsMargins(14, 10, 14, 10)
-        self.label = QLabel()
+        self._box = QVBoxLayout(self)
+        self.label = PlainLabel()
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        box.addWidget(self.label)
+        self._box.addWidget(self.label)
+        themes.bus().changed.connect(self._room)
+        self._room()
+
+    def _room(self) -> None:
+        """Room under the bubble for its shadow, over a theme's background only."""
+        self._box.setContentsMargins(14, 10, 14, 10 + (SHADOW_PAD if card_shadow() else 0))
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(self.rect())
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         big, small = 16.0, 4.0
+        if card_shadow():                                   # a card's shadow, thrown down into the room kept for it
+            r.adjust(0, 0, 0, -SHADOW_PAD)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for i in range(1, SHADOW_PAD + 1):
+                p.setPen(QPen(QColor(0, 0, 0, int(46 * (1 - i / (SHADOW_PAD + 1)) ** 2)), 1.0))
+                p.drawRoundedRect(r.adjusted(1.5, 2.5, -1.5, i), big - 2, big - 2)
         path = QPainterPath()
         path.moveTo(r.left() + big, r.top())
         path.lineTo(r.right() - big, r.top())
@@ -629,7 +570,12 @@ class QuestionBubble(QFrame):
         path.quadTo(r.left(), r.bottom(), r.left(), r.bottom() - big)
         path.lineTo(r.left(), r.top() + big)
         path.quadTo(r.left(), r.top(), r.left() + big, r.top())
-        p.fillPath(path, QColor(CONTROL))
+        fill = QColor(CONTROL)
+        if themes.current().family != "plain":   # over a theme's background: dark glass (widgets.CARD_ALPHA)
+            fill.setAlphaF(CARD_ALPHA)
+        p.setPen(QPen(QColor(255, 255, 255, tokens.HAIR_HOVER_ALPHA), 1))   # a card has a thin light border (Harry, 2026-12-24)
+        p.setBrush(fill)
+        p.drawPath(path)
         p.end()
 
 
@@ -771,18 +717,16 @@ class ChatTurn(QWidget):
         head.setSpacing(8)
         self.stage_label = ShimmerLabel()
         head.addWidget(self.stage_label)
-        self.dots = StepDots()
-        head.addWidget(self.dots)
         head.addStretch(1)
         self.stage_row = QWidget()
         self.stage_row.setLayout(head)
         head.setContentsMargins(0, 1, 0, 0)
         a.addWidget(self.stage_row)
-        self.answer = QLabel()
+        self.answer = PlainLabel()
         self.answer.setWordWrap(True)
         self.answer.setTextFormat(Qt.TextFormat.RichText)
         self.answer.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.answer.setStyleSheet(f"font-size: 14px; color: {TEXT};")
+        self.answer.setStyleSheet(f"font-size: {CHAT_PX}px; color: {TEXT};")
         self.answer.hide()
         a.addWidget(self.answer)
         # A long wait after the first words (a skin is drawn for ~40 s after "Vou desenhar…"):
@@ -868,7 +812,7 @@ class ChatTurn(QWidget):
         rating with no tester id for the fact-check (server/feedback.py)."""
         self.rating = 0 if self.rating == value else value
         self.up_btn.set_rest(OK_GREEN if self.rating == 1 else TEXT_3)
-        self.down_btn.set_rest(ACCENT if self.rating == -1 else TEXT_3)
+        self.down_btn.set_rest(ALERT if self.rating == -1 else TEXT_3)
         if self.turn_id:
             self.rated.emit(self.turn_id, self.rating)
 
@@ -876,11 +820,11 @@ class ChatTurn(QWidget):
     def set_question(self, text: str) -> None:
         self.question_text = text
         if text:
-            self.question.setText(html.escape(text))
-            self.question.setStyleSheet(f"font-size: 14px; color: {TEXT};")
+            self.question.setText(text)
+            self.question.setStyleSheet(f"font-size: {CHAT_PX}px; color: {TEXT};")
         else:  # F8 pressed, the words are still on their way
             self.question.setText(ui(self.lang, "chat_stage_listening"))
-            self.question.setStyleSheet(f"font-size: 14px; color: {TEXT_3};")
+            self.question.setStyleSheet(f"font-size: {CHAT_PX}px; color: {TEXT_3};")
 
     # ---------------------------------------------------------------- thinking
     def set_stage(self, stage: str) -> None:
@@ -894,8 +838,6 @@ class ChatTurn(QWidget):
         elif self.answer_card.isHidden():
             self.answer_card.show()
             motion.fade_in(self.answer_card)
-        steps = {"listening": 0, "screen": 0, "pensando": 1, "pesquisando": 2}
-        self.dots.set_step(steps[stage])
         self.stage_label.set_text(ui(self.lang, f"chat_stage_{stage}"), shimmer=True)
         self.mini.set_thinking(True)
 
@@ -941,8 +883,6 @@ class ChatTurn(QWidget):
         self.stage = ""
         self.stop_work()
         self.mini.set_thinking(False)
-        self.dots.set_step(3, done=True)
-        self.dots.hide()
         self.stage_label.set_text(time.strftime("%H:%M"), shimmer=False)
         self.stage_row.hide()  # the stage was the first line while thinking; the time moves to the actions
         self.time_label.setText(time.strftime("%H:%M"))
@@ -990,7 +930,6 @@ class ChatTurn(QWidget):
         if not self.answer_text and outcome == "agent":
             # a level-3 task: its card is the answer, and it is drawn inside answer_card (agent_row)
             self.mini.set_thinking(False)
-            self.dots.hide()
             self.stage = ""
             self.stage_row.hide()
             self.answer_card.show()
@@ -1002,7 +941,6 @@ class ChatTurn(QWidget):
             key = {"failed": "chat_failed", "no_game": "chat_no_game",
                    "cap_reached": "chat_cap"}.get(outcome, "chat_cancelled")
             self.mini.set_thinking(False)
-            self.dots.hide()
             self.stage = ""
             self.stage_row.show()
             self.stage_label.set_text(ui(self.lang, key), shimmer=False)
@@ -1080,7 +1018,7 @@ class ChatTurn(QWidget):
                             + _size_text(int(item.get("size") or 0), self.lang))
             if item.get("needs_loader"):
                 bits.append(ui(self.lang, "chat_mods_fabric"))
-            text = _label(" · ".join(b for b in bits if b), size=13, color=TEXT_2)
+            text = _label(" · ".join(b for b in bits if b), size=13, color=TEXT_2, rich=True)
             text.setWordWrap(True)
             h.addWidget(text, 1)
             btn = QPushButton(ui(self.lang, "chat_mods_update" if item.get("update") else "chat_mods_install"))
@@ -1118,17 +1056,25 @@ class ChatTurn(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
         if state in ("done", "failed", "cancelled"):
-            ic = QLabel()
-            icon = {"done": ("check", OK_GREEN), "failed": ("close", ACCENT)}.get(state, ("close", TEXT_3))
-            ic.setPixmap(line_icon(icon[0], icon[1], 14, 1.0).pixmap(14, 14))  # 1.0: the tick drawn
+            ic = PlainLabel()
+            icon = {"done": ("check", OK_GREEN), "failed": ("close", ALERT)}.get(state, ("close", TEXT_3))
+            ic.setPixmap(line_icon(icon[0], icon[1], 14).pixmap(14, 14))
             ic.setAlignment(Qt.AlignmentFlag.AlignTop)
             row.addWidget(ic)
         words = text or ui(self.lang, {"installing": "chat_mods_installing", "cancelled": "chat_mods_cancelled"}
                             .get(state, "chat_mods_cancelled"))
-        lab = _label(words, size=13, color=TEXT if state == "done" else TEXT_2 if state != "cancelled" else TEXT_3)
-        lab.setWordWrap(True)
-        lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        row.addWidget(lab, 1)
+        if state == "installing":
+            lab = WorkingLine(size=13, color=TEXT_2)
+            lab.set_text(words, True)
+        else:
+            lab = _label(words, size=13, color=TEXT if state == "done" else TEXT_2 if state != "cancelled" else TEXT_3)
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if state == "installing":
+            row.addWidget(lab, 0, Qt.AlignmentFlag.AlignLeft)  # as wide as its words: the light stays on them
+            row.addStretch(1)
+        else:
+            row.addWidget(lab, 1)
         lay.addWidget(line)
         self.mods_row.show()
         motion.fade_in(self.mods_row, rise=0)
@@ -1148,7 +1094,7 @@ class ChatTurn(QWidget):
                 w.deleteLater()
         self._skin_note = None
         self._skin_offer = None
-        pic = QLabel()
+        pic = PlainLabel()
         if not preview.isNull():
             pic.setPixmap(preview.scaledToHeight(SKIN_PREVIEW_H, Qt.TransformationMode.FastTransformation))
         pic.setStyleSheet(f"background: {CONTROL}; border-radius: 10px; padding: 10px;")
@@ -1158,7 +1104,7 @@ class ChatTurn(QWidget):
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
-        h.addWidget(_label(f"<b>{_esc(name)}</b>", size=13, color=TEXT_2))
+        h.addWidget(_label(f"<b>{_esc(name)}</b>", size=13, color=TEXT_2, rich=True))
         btn = QPushButton(ui(self.lang, "chat_skin_save"))
         btn.setObjectName("primary")
         btn.setFixedHeight(30)
@@ -1211,7 +1157,7 @@ class ChatTurn(QWidget):
         paras = [p for p in str(text or "").split("\n") if p.strip()]
         wait_line = paras.pop() if state == "waiting" and len(paras) > 1 else ""
         for i, para in enumerate(paras):
-            color = ACCENT if state in ("failed", "result_failed", "launcher_open") else TEXT if i == 0 else TEXT_2
+            color = ALERT if state in ("failed", "result_failed", "launcher_open") else TEXT if i == 0 else TEXT_2
             if path and str(path) in para:
                 body = _esc(para).replace(_esc(path), f"<a href='file' style='color: {TEXT}; text-decoration: underline;'>"
                                                       f"{_esc(path)}</a>")
@@ -1270,9 +1216,8 @@ class ChatTurn(QWidget):
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        ic = QLabel()
-        # frame 1.0: the animated tick is still undrawn at rest (frame 0 is an empty picture)
-        ic.setPixmap(line_icon("check" if saved else "close", OK_GREEN if saved else TEXT_3, 14, 1.0).pixmap(14, 14))
+        ic = PlainLabel()
+        ic.setPixmap(line_icon("check" if saved else "close", OK_GREEN if saved else TEXT_3, 14).pixmap(14, 14))
         row.addWidget(ic)
         row.addWidget(_label(ui(self.lang, "chat_saved" if saved else "chat_not_saved"), size=13,
                              color=TEXT if saved else TEXT_3))
@@ -1364,6 +1309,15 @@ class _ListHost(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start(33)
 
+    def event(self, event) -> bool:
+        """Grow before the rows are laid out. A row that joins a full column was laid out in the old height first, and
+        everything above it was squeezed for a moment (the plan card's reasons and buttons cut, live 2026-12-25)."""
+        if event.type() in (QEvent.Type.LayoutRequest, QEvent.Type.Resize) and self.layout() is not None:
+            need = self.layout().totalHeightForWidth(self.width())
+            if need >= 0 and need != self.minimumHeight():
+                self.setMinimumHeight(need)
+        return super().event(event)
+
     def _tick(self) -> None:
         if self.target is not None and not motion.quiet(self):
             r = self._glow_rect()
@@ -1404,8 +1358,8 @@ class TabBar(QWidget):
 
     changed = Signal(int)
     close_requested = Signal()
-    LEAD_MS, TRAIL_MS, SQUASH_MS = 180, 320, 160
-    TRAIL_WAIT_MS = 60
+    LEAD_MS, TRAIL_MS, SQUASH_MS = motion.TAB_LEAD, motion.TAB_TRAIL, motion.TAB_SQUASH
+    TRAIL_WAIT_MS = motion.TAB_TRAIL_WAIT
 
     def __init__(self) -> None:
         super().__init__()
@@ -1505,7 +1459,7 @@ class TabBar(QWidget):
         going_right = target.center().x() > (self._l + self._r) / 2
         lead, trail = ("_r", "_l") if going_right else ("_l", "_r")
         end = {"_l": target.left(), "_r": target.right()}
-        self._anim(lead, end[lead], self.LEAD_MS, QEasingCurve.Type.OutCubic)
+        self._anim(lead, end[lead], self.LEAD_MS, motion.CURVE)
         # the trailing edge waits a beat before it follows (OutBack starts fast: without
         # the wait the two edges move almost together and there is no stretch), and
         # still lands at TRAIL_MS
@@ -1521,7 +1475,7 @@ class TabBar(QWidget):
 
         def follow() -> None:
             if token == self._trail_token:
-                self._anim(trail, end[trail], self.TRAIL_MS - self.TRAIL_WAIT_MS, QEasingCurve.Type.OutBack,
+                self._anim(trail, end[trail], self.TRAIL_MS - self.TRAIL_WAIT_MS, motion.OVERSHOOT,
                            record=False)
         if motion.enabled():
             QTimer.singleShot(self.TRAIL_WAIT_MS, self, follow)
@@ -1534,7 +1488,7 @@ class TabBar(QWidget):
         def step(v: float) -> None:
             self._squash = 1.0 - abs(1.0 - 2.0 * v)
             self.update()
-        motion.tween(self, 0.0, 1.0, self.SQUASH_MS, step, curve=QEasingCurve.Type.Linear)
+        motion.tween(self, 0.0, 1.0, self.SQUASH_MS, step, curve=motion.EVEN)
 
     def blob(self) -> QRectF:
         b = self.buttons[self.index].geometry()
@@ -1546,7 +1500,7 @@ class TabBar(QWidget):
         def step(v: float) -> None:
             self._bump = v
             self.update()
-        motion.tween(self, 1.0, 0.0, motion.LAYOUT * 2, step)
+        motion.tween(self, 1.0, 0.0, motion.FLASH, step)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -1561,16 +1515,16 @@ class TabBar(QWidget):
         p.drawRoundedRect(cap.adjusted(0.5, 0.5, -0.5, -0.5), cap.height() / 2, cap.height() / 2)
         if self._placed:
             r = self.blob()
-            fill = QColor(ACCENT)
+            fill = QColor(tokens.ACCENT)
             fill.setAlphaF(0.14)
-            edge = QColor(ACCENT)
+            edge = QColor(tokens.ACCENT)
             edge.setAlphaF(0.55)
             p.setPen(QPen(edge, 1))
             p.setBrush(fill)
             p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), r.height() / 2, r.height() / 2)
         if self._bump > 0.01:
             b = QRectF(self.buttons[1].geometry())
-            c = QColor(ACCENT)
+            c = QColor(tokens.ACCENT)
             c.setAlphaF(0.30 * self._bump)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(c)
@@ -1591,11 +1545,16 @@ class _Editor(QPlainTextEdit):
 
 
 class Chip(QPushButton):
-    """A round chip (the game, "Lembrar"). `checkable` chips fill blue when on."""
+    """A round chip (the game, "Lembrar"). `checkable` chips fill when on: blue in Ombri's own themes, the
+    theme's accent under a theme (Harry, 2026-12-25: "Lembrar" stayed blue over Minecraft's green)."""
 
     def __init__(self, checkable: bool = False) -> None:
         super().__init__()
         self.setObjectName("chatchip")
+        if checkable:
+            themes.styled(self, lambda: "" if themes.current().family == "plain" else
+                          f"QPushButton#chatchip:checked {{ background: {tokens.ACCENT}; color: {tokens.ACCENT_INK}; "
+                          f"border: 1px solid {tokens.ACCENT}; }}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(28)
         self.setCheckable(checkable)
@@ -1619,6 +1578,8 @@ class ChatInput(Panel):
         box.setSpacing(8)
         self.edit = _Editor()
         self.edit.setObjectName("chatedit")
+        themes.bus().changed.connect(lambda: self._set_focus(self._focus))   # the border holds the accent: a new theme, a new border
+        themes.bus().changed.connect(self._remember_icon)
         self.edit.setTabChangesFocus(True)
         self.edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.edit.setFixedHeight(44)
@@ -1641,6 +1602,8 @@ class ChatInput(Panel):
         self.hint = _label("", size=11, color=TEXT_3)
         row.addWidget(self.hint)
         row.addStretch(1)
+        self.mode = ModeSwitch()   # normal or Combo, when the server offers Combo
+        row.addWidget(self.mode)
         self.mic = MicButton()
         self.mic.clicked.connect(self.mic_requested.emit)
         row.addWidget(self.mic)
@@ -1650,10 +1613,30 @@ class ChatInput(Panel):
         box.addLayout(row)
         self._focus = 0.0
 
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._fit()
+
+    def set_mode(self, lang: str, enabled: bool, on: bool) -> None:
+        """Normal or Combo (ModeSwitch), and the row made to fit with or without it."""
+        self.mode.set_mode(lang, enabled, on)
+        self._fit()
+
+    def _fit(self) -> None:
+        """A narrow box has no room for everything: Combo's switch becomes one round button, and with it
+        there "Lembrar" keeps its icon and loses its word (the word stays as its tooltip and its name)."""
+        narrow = self.width() < ModeSwitch.NARROW
+        self.mode.set_compact(narrow)
+        word = ui(self.lang, "chat_remember")
+        short = narrow and not self.mode.isHidden()
+        self.remember_chip.setText("" if short else word)
+        self.remember_chip.setToolTip(word if short else "")
+        self.remember_chip.setAccessibleName(word)
+
     def set_language(self, lang: str, keys: dict) -> None:
         self.lang = lang
         self.keys = dict(keys)
-        self.remember_chip.setText(ui(lang, "chat_remember"))
+        self._fit()   # "Lembrar", whole or icon only
         self.set_game(self._game)
         self._remember_toggled(self.remember_chip.isChecked())
         self.mic.setToolTip(ui(lang, "chat_mic", ask=keys.get("ask", "F8")))
@@ -1668,7 +1651,12 @@ class ChatInput(Panel):
 
     def _remember_toggled(self, on: bool) -> None:
         self.edit.setPlaceholderText(ui(self.lang, "chat_remember_placeholder" if on else "chat_placeholder"))
-        self.remember_chip.setIcon(line_icon("check" if on else "note", "#14161C" if on else TEXT_2, 13))
+        self._remember_icon()
+
+    def _remember_icon(self) -> None:
+        """An icon is a picture: a new theme, a new one, in its ink."""
+        on = self.remember_chip.isChecked()
+        self.remember_chip.setIcon(line_icon("check" if on else "note", tokens.ACCENT_INK if on else TEXT_2, 13))
 
     def _changed(self) -> None:
         text = self.edit.toPlainText()
@@ -1708,8 +1696,8 @@ class ChatInput(Panel):
         def step(v: float) -> None:
             self.edit.setPlainText(text[:int(round(v))])
             self.edit.moveCursor(self.edit.textCursor().MoveOperation.End)
-        motion.tween(self, 0.0, float(len(text)), min(400, 18 * len(text)), step,
-                     curve=motion.QEasingCurve.Type.Linear)
+        motion.tween(self, 0.0, float(len(text)), min(motion.TYPE_MAX, motion.TYPE_CHAR * len(text)), step,
+                     curve=motion.EVEN)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - focus: the hairline warms toward coral
         if obj is self.edit and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
@@ -1717,9 +1705,16 @@ class ChatInput(Panel):
             motion.tween(self, self._focus, to, motion.FAST, self._set_focus)
         return super().eventFilter(obj, event)
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        from client.gui.backdrop import Backdrop
+        layer = self.window().findChild(Backdrop)          # the theme's background draws the halos around this box
+        if layer is not None:
+            layer.follow_ask(self)
+
     def _set_focus(self, v: float) -> None:
         self._focus = v
-        c = QColor(ACCENT)
+        c = QColor(tokens.ACCENT)
         base = QColor(HAIR)
         mix = QColor(int(base.red() + (c.red() - base.red()) * v), int(base.green() + (c.green() - base.green()) * v),
                      int(base.blue() + (c.blue() - base.blue()) * v), int(base.alpha() + (80 - base.alpha()) * v))
@@ -1756,6 +1751,8 @@ class PlusButton(QPushButton):
     """The quick menu's + (32 px, a CONTROL hairline circle). Open, it turns
     45 degrees into an x (`rotate_to`)."""
 
+    ripple_shape = (0, None)
+
     def __init__(self) -> None:
         super().__init__()
         self.setFixedSize(32, 32)
@@ -1768,7 +1765,7 @@ class PlusButton(QPushButton):
         def step(v: float) -> None:
             self.angle = v
             self.update()
-        motion.tween(self, self.angle, float(deg), 220, step, curve=QEasingCurve.Type.OutBack)
+        motion.tween(self, self.angle, float(deg), motion.PLUS_TURN, step, curve=motion.OVERSHOOT)
 
     def enterEvent(self, event) -> None:  # noqa: N802
         motion.tween(self, self._hover, 1.0, motion.FAST, self._set_hover)
@@ -1810,6 +1807,8 @@ PILL_H, PILL_STEP = 34, 42
 class QuickPill(QPushButton):
     """One shortcut above the input: height 34, a pill, #16181E at 92 %, a
     hairline, a 16 px line icon and 13 px text."""
+
+    ripple_shape = (0, None)
 
     def __init__(self, icon: str, key: str) -> None:
         super().__init__()
@@ -1927,18 +1926,19 @@ class QuickMenu(QObject):
             if motion.enabled():
                 seq = QSequentialAnimationGroup()
                 if on and i:
-                    seq.addPause(35 * i)
+                    seq.addPause(motion.MENU_STAGGER * i)
                 a = QPropertyAnimation(pill, b"pos")
-                a.setDuration(260 if on else 140)
+                a.setDuration(motion.MENU_RISE if on else motion.MENU_SINK)
                 a.setStartValue(base if on else end)
                 a.setEndValue(end if on else base)
-                a.setEasingCurve(QEasingCurve.Type.OutBack if on else QEasingCurve.Type.InCubic)
+                a.setEasingCurve(motion.OVERSHOOT if on else motion.LEAVE)
                 seq.addAnimation(a)
                 self.group.addAnimation(seq)
                 if on and i:
-                    QTimer.singleShot(35 * i, pill, lambda pl=pill: pl.fade_to(1.0, 200))
+                    QTimer.singleShot(motion.MENU_STAGGER * i, pill,
+                                      lambda pl=pill: pl.fade_to(1.0, motion.MENU_FADE_IN))
                 else:
-                    pill.fade_to(1.0 if on else 0.0, 200 if on else 140)
+                    pill.fade_to(1.0 if on else 0.0, motion.MENU_FADE_IN if on else motion.MENU_FADE_OUT)
             else:
                 pill.move(end if on else base)
                 pill.effect.setOpacity(1.0 if on else 0.0)
@@ -1964,7 +1964,10 @@ class QuickMenu(QObject):
         if t == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
             self.set_open(False)
             return True
-        if t == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget) and obj.isWindow():
+        # any widget's press, as it is first handed to it: a button takes its press and the window
+        # takes the top bar's (to move), so neither ever reached the window itself, and the menu
+        # stayed open over the page a sidebar row had just brought up
+        if t == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
             gp = event.globalPosition().toPoint()
             inside = [w for w in self.visible_pills() + [self.anchor]
                       if w.isVisible() and w.rect().contains(w.mapFromGlobal(gp))]
@@ -1981,6 +1984,7 @@ class SendButton(QPushButton):
     (0 -> 1, eased) blends the two; `press()` shrinks it a little."""
 
     R = 15.0
+    ripple_shape = (5, None)
 
     def __init__(self) -> None:
         super().__init__()
@@ -2015,14 +2019,15 @@ class SendButton(QPushButton):
         if k > 0.01:  # soft glow
             from PySide6.QtGui import QRadialGradient
             g = QRadialGradient(c, r + 6)
-            g.setColorAt(0.6, QColor(255, 107, 74, int(140 * k)))
-            g.setColorAt(1.0, QColor(255, 107, 74, 0))
+            glow = QColor(tokens.ACCENT)
+            g.setColorAt(0.6, QColor(glow.red(), glow.green(), glow.blue(), int(140 * k)))
+            g.setColorAt(1.0, QColor(glow.red(), glow.green(), glow.blue(), 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(g)
             p.drawEllipse(c, r + 6, r + 6)
         disc = QPainterPath()
         disc.addEllipse(c, r, r)
-        p.fillPath(disc, mix(CONTROL, ACCENT, k))  # flat face, no gradient
+        p.fillPath(disc, mix(CONTROL, tokens.ACCENT, k))  # flat face, no gradient
         p.save()
         p.setClipPath(disc)
         dot = mix("#1C1F26", "#6E1908", k)
@@ -2038,7 +2043,7 @@ class SendButton(QPushButton):
         p.setPen(QPen(QColor(255, 150, 120, int(90 * k)), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(c, r - 0.5, r - 0.5)
-        pen = QPen(mix(TEXT_3, "#14161C", k), 2.6)
+        pen = QPen(mix(TEXT_3, tokens.ACCENT_INK, k), 2.6)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         p.setPen(pen)
@@ -2048,9 +2053,117 @@ class SendButton(QPushButton):
         p.end()
 
 
+class ModeSwitch(QAbstractButton):
+    """Normal or Combo, in the question box (Harry, 2026-12-24): one spark for a question and its answer,
+    three for Combo, where Ombri does the work. The lit side is the mode now; Combo's is in the accent.
+    A click ASKS for the other mode (`requested`): the switch turns only when the app says the mode changed
+    (`set_mode`), so it never shows a mode the server did not give. Hidden when the server offers no Combo."""
+
+    requested = Signal(bool)
+    ripple_shape = (0, None)   # fully round, like its track (motion.button_shape)
+    W, H = 68, 32
+    NARROW = 520   # a question box narrower than this has no room for two sides: one round button, the mode now
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.compact = False
+        self.ring = False      # the keyboard's ring: only when Tab brought the focus
+        self._hover = False
+        self._anim = None
+        self.setFixedSize(self.W, self.H)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.on = False
+        self._k = 0.0          # where the lit side is: 0 normal, 1 Combo
+        self.clicked.connect(lambda *_: self.requested.emit(not self.on))
+        self.hide()
+
+    def set_mode(self, lang: str, enabled: bool, on: bool) -> None:
+        self.setVisible(enabled)
+        said = f"{MODE_NAME}: {ui(lang, 'combo_on' if on else 'combo_off')}. {ui(lang, 'combo_tip', name=MODE_NAME)}"
+        self.setToolTip(said)
+        self.setAccessibleName(said)
+        if on != self.on:
+            self.on = on
+            if self._anim is not None:
+                try:
+                    self._anim.stop()
+                except RuntimeError:
+                    pass
+            self._anim = motion.tween(self, self._k, 1.0 if on else 0.0, motion.SWITCH if self.isVisible() else 0, self._slide)
+
+    def set_compact(self, on: bool) -> None:
+        if on != self.compact:
+            self.compact = on
+            self.setFixedSize(self.H if on else self.W, self.H)
+            self.update()
+
+    def _slide(self, v: float) -> None:
+        self._k = float(v)
+        self.update()
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        self.ring = event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self.ring = False
+        self.update()
+        super().focusOutEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    @staticmethod
+    def _spark(p: QPainter, x: float, y: float, r: float) -> None:
+        path = QPainterPath(QPointF(x, y - r))
+        for dx, dy in ((0.25, -0.25), (1, 0), (0.25, 0.25), (0, 1), (-0.25, 0.25), (-1, 0), (-0.25, -0.25)):
+            path.lineTo(x + dx * r, y + dy * r)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if self.ring:
+            p.setPen(QPen(QColor(TEXT_2), 1))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, tokens.HAIR_HOVER_ALPHA if self._hover else tokens.HAIR_ALPHA), 1))
+        p.setBrush(QColor(tokens.CARD))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        half = self.H - 6 if self.compact else (self.W - 6) / 2
+        lit = QRectF(3 + (0 if self.compact else half * self._k), 3, half, self.H - 6)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(mix(CONTROL, tokens.ACCENT, self._k))
+        p.drawRoundedRect(lit, lit.height() / 2, lit.height() / 2)
+        cy = self.H / 2
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        sides = ((self._k >= 0.5, self.H / 2),) if self.compact else ((False, 3 + half / 2), (True, 3 + half * 1.5))
+        for combo, cx in sides:
+            chosen = 1.0 if self.compact else (self._k if combo else 1.0 - self._k)
+            ink = mix(TEXT_3, tokens.ACCENT_INK if combo else TEXT, chosen)   # dark words on the accent, as on the main buttons
+            p.setPen(QPen(ink, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            if combo:
+                for dx, dy, size in ((-3.5, 1.5, 6.0), (5.5, -4.5, 3.6), (5.5, 5.5, 2.8)):
+                    self._spark(p, cx + dx, cy + dy, size)
+            else:
+                self._spark(p, cx, cy, 7.5)
+
+
 class MicButton(QPushButton):
     """The mic (= F8). While Ombri listens: a blue ring pulses and five bars
-    follow the real mic level (`set_level`)."""
+    follow the real mic level (`set_level`). Round, like the + and send beside it."""
+
+    ripple_shape = (1, None)
 
     def __init__(self) -> None:
         super().__init__()
@@ -2100,7 +2213,7 @@ class MicButton(QPushButton):
         c = QPointF(self.width() / 2, self.height() / 2)
         if self.listening:
             t = time.monotonic() - self._t0
-            k = 0.5 - 0.5 * math.cos(t * 2 * math.pi / 1.4)
+            k = 0.5 - 0.5 * math.cos(t * 2 * math.pi / motion.LOOP_MIC)
             ring = QColor(OK_GREEN)
             ring.setAlphaF(0.25 + 0.35 * k)
             p.setPen(QPen(ring, 1.5))
@@ -2118,7 +2231,7 @@ class MicButton(QPushButton):
                 bg.setAlphaF(self._hover)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(bg)
-                p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+                p.drawEllipse(c, 15, 15)
             p.drawPixmap(8, 8, line_icon("mic", TEXT if self._hover > 0.5 else TEXT_2, 16).pixmap(16, 16))
         p.end()
 
@@ -2133,7 +2246,7 @@ class Suggestion(Panel):
         col = QVBoxLayout(self)
         col.setContentsMargins(SHADOW_PAD + 12, SHADOW_PAD + 8, SHADOW_PAD + 10, SHADOW_PAD + 10)
         col.setSpacing(3)
-        ic = QLabel()
+        ic = PlainLabel()
         ic.setPixmap(line_icon(icon, TEXT_3, 16).pixmap(16, 16))
         col.addWidget(ic)
         self.title = _label("", size=13, weight=600)
@@ -2152,7 +2265,15 @@ class Suggestion(Panel):
 
 
 class EmptyState(QWidget):
+    """The empty chat: a question, a line, three suggestions. The suggestions sit side by side,
+    and one under another when this is narrower than `stack_under`. Today's chat never is (it is
+    440 wide here, three across, as always; the limit sits well under that). In the 0.3.0 frame the window can be made narrow,
+    and three across wrapped each title over three or four lines: there `ChatView.set_framed`
+    raises the limit to STACK_UNDER_FRAMED."""
+
     fill_requested = Signal(str)
+    STACK_UNDER = 400
+    STACK_UNDER_FRAMED = 560
 
     def __init__(self) -> None:
         super().__init__()
@@ -2169,14 +2290,49 @@ class EmptyState(QWidget):
         self.sub.setWordWrap(True)
         col.addWidget(self.sub)
         col.addSpacing(10)
-        grid = QHBoxLayout()
+        grid = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         grid.setSpacing(0)
+        self._grid = grid
+        self.stack_under = self.STACK_UNDER
         self.suggestions = [Suggestion("chat"), Suggestion("cube"), Suggestion("note")]
         for s in self.suggestions:
             s.clicked.connect(self.fill_requested.emit)
             grid.addWidget(s, 1)
         col.addLayout(grid)
         col.addStretch(2)
+
+    def stacked(self) -> bool:
+        return self._grid.direction() == QBoxLayout.Direction.TopToBottom
+
+    def set_stack_under(self, width: int) -> None:
+        self.stack_under = width
+        self._arrange()
+
+    def _arrange(self) -> None:
+        stack = self.width() < self.stack_under
+        # one under another needs height too: on a short screen (a small laptop's 464 px) the three
+        # were squeezed until their words were cut. Wide enough for three across, they go across.
+        # Asked from this size alone, never from the layout as it stands: the same size always
+        # gives the same arrangement, whatever it was before.
+        if stack and self.width() >= self.STACK_UNDER and self._stacked_height() > self.height():
+            stack = False
+        want = QBoxLayout.Direction.TopToBottom if stack else QBoxLayout.Direction.LeftToRight
+        if want != self._grid.direction():
+            self._grid.setDirection(want)
+
+    def _stacked_height(self) -> int:
+        """The height the title, the line and the three suggestions one under another need at this width."""
+        m = self.layout().contentsMargins()
+        w = max(1, self.width() - m.left() - m.right())
+
+        def need(part: QWidget) -> int:
+            h = part.heightForWidth(w)
+            return h if h >= 0 else part.minimumSizeHint().height()
+        return need(self.title) + need(self.sub) + 10 + 3 * self.layout().spacing() + sum(need(s) for s in self.suggestions)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._arrange()
 
     def set_texts(self, lang: str, game: str | None) -> None:
         self.title.setText(ui(lang, "chat_empty_title", game=game) if game else ui(lang, "chat_empty_title_nogame"))
@@ -2312,7 +2468,7 @@ class LinksView(QWidget):
             row = LinkRow(clean, self.lang)
             self.list.insertWidget(self.list.count() - 1, row)
             if n < 12:  # the first screenful staggers in; the rest just appear
-                motion.fade_in(row, delay=n * motion.STAGGER // 2)
+                motion.fade_in(row, delay=n * motion.ROW_STAGGER)
             n += 1
 
     def rows(self) -> list[LinkRow]:
@@ -2333,8 +2489,7 @@ class HistoryRow(QPushButton):
         col.setContentsMargins(SHADOW_PAD + 10, 8, 10, 8)
         col.setSpacing(2)
         title = str(session.get("title") or "") or ui(lang, "history_untitled")
-        self.title = _label(html.escape(title), size=14, weight=600)
-        self.title.setTextFormat(Qt.TextFormat.RichText)
+        self.title = _label(title, size=14, weight=600)
         col.addWidget(self.title)
         n = int(session.get("count") or 0)
         count = ui(lang, "history_turn") if n == 1 else ui(lang, "history_turns", n=n)
@@ -2387,23 +2542,29 @@ class HistoryView(QWidget):
         self.list.addStretch(1)
         self.scroll.setWidget(self.host)
         lc.addWidget(self.scroll, 1)
-        foot = QHBoxLayout()
-        foot.setSpacing(10)
+        # One row in a wide window: the line at the left, the two buttons at the right. Where the three do not fit
+        # (a narrow window, a longer language), the line goes above the buttons; and the buttons one above the
+        # other if they still do not (`_fit_foot`): never a word cut.
+        self.foot = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.foot.setSpacing(10)
         self.local = _label("", size=12, color=TEXT_3)
-        foot.addWidget(self.local)
-        foot.addStretch(1)
+        self.foot.addWidget(self.local, 1)
+        self.foot_btns = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.foot_btns.setSpacing(10)
         self.keep_btn = QPushButton()
         self.keep_btn.setObjectName("textlink")
         self.keep_btn.setCheckable(True)
         self.keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.keep_btn.clicked.connect(self._keep_clicked)
-        foot.addWidget(self.keep_btn)
+        self.foot_btns.addWidget(self.keep_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self.clear_btn = QPushButton()
         self.clear_btn.setObjectName("textlink")
         self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_btn.clicked.connect(self._clear_clicked)
-        foot.addWidget(self.clear_btn)
-        lc.addLayout(foot)
+        self.foot_btns.addWidget(self.clear_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.foot.addLayout(self.foot_btns)
+        self.foot.setAlignment(self.foot_btns, Qt.AlignmentFlag.AlignLeft)
+        lc.addLayout(self.foot)
         self.pages.addWidget(listing)
 
         # one session, read-only
@@ -2455,6 +2616,28 @@ class HistoryView(QWidget):
         self.keep_btn.setText(("✓ " if on else "") + ui(self.lang, "history_keep"))
         self.local.setText(ui(self.lang, "history_local"))
         self.clear_btn.setText(ui(self.lang, "history_clear_sure" if self._sure else "history_clear"))
+        self._fit_foot()
+
+    def _fit_foot(self) -> None:
+        """The foot as one row if its words fit the page, else the line above the buttons, else all three stacked.
+        Measured with each button's LONGEST words ("✓ " on, "are you sure?"), whatever it says now: the arrangement
+        must not change between the two clicks of "clear", or the button leaves the pointer and the second click
+        falls on nothing."""
+        def widest(button: QPushButton, text: str) -> int:
+            letters = button.fontMetrics()
+            return button.sizeHint().width() + max(0, letters.horizontalAdvance(text) - letters.horizontalAdvance(button.text()))
+
+        gap, room = self.foot.spacing(), self.pages.width()
+        buttons = (widest(self.keep_btn, "✓ " + ui(self.lang, "history_keep")) + gap
+                   + widest(self.clear_btn, ui(self.lang, "history_clear_sure")))
+        row = self.local.sizeHint().width() + gap + buttons
+        across, down = QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.TopToBottom
+        self.foot.setDirection(across if row <= room else down)
+        self.foot_btns.setDirection(across if buttons <= room else down)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._fit_foot()
 
     def _keep_clicked(self) -> None:
         self.set_keep(self.keep_btn.isChecked())
@@ -2511,7 +2694,7 @@ class HistoryView(QWidget):
             row.clicked.connect(lambda _=False, sid=row.session_id: self.open_session(sid))
             self.list.insertWidget(self.list.count() - 1, row)
             if n < 12:
-                motion.fade_in(row, delay=n * motion.STAGGER // 2)
+                motion.fade_in(row, delay=n * motion.ROW_STAGGER)
 
     def rows(self) -> list[HistoryRow]:
         return self.host.findChildren(HistoryRow)
@@ -2584,13 +2767,15 @@ class _RoomForStrip(QObject):
     """Gives the conversation its bottom margin back when the hint strip hides
     (timed out, ticked off, replaced). Owned by the strip, dies with it."""
 
-    def __init__(self, strip, on_close) -> None:
+    def __init__(self, strip, on_close, on_resize=None) -> None:
         super().__init__(strip)
-        self.on_close = on_close
+        self.on_close, self.on_resize = on_close, on_resize
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if event.type() == QEvent.Type.Hide and obj.isHidden():
             self.on_close()
+        elif event.type() == QEvent.Type.Resize and self.on_resize is not None and not obj.isHidden():
+            self.on_resize(obj)   # the strip grew or shrank (re-wrapped, or a card under another theme): the room follows
         return False
 
 
@@ -2644,8 +2829,9 @@ class ChatView(QWidget):
         col.addWidget(self.tabs)
         self.banner = _label("", size=12, color="#14161C")
         self.banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.banner.setStyleSheet(f"background: {ACCENT}; color: #14161C; font-size: 12px; font-weight: 600;")
+        self.banner.setStyleSheet(f"background: {ALERT}; color: #14161C; font-size: 12px; font-weight: 600;")
         self.banner.setMaximumHeight(0)
+        self._banner_target, self._banner_slide = 0, 0
         col.addWidget(self.banner)
         self.pages = QStackedWidget()
         col.addWidget(self.pages, 1)
@@ -2653,7 +2839,9 @@ class ChatView(QWidget):
         # Conversa
         talk = QWidget()
         t = QVBoxLayout(talk)
-        t.setContentsMargins(SIDE - SHADOW_PAD, 0, SIDE - SHADOW_PAD, 8)
+        self._talk_col = t
+        themes.bus().changed.connect(self._ask_room)
+        self._ask_room()
         t.setSpacing(4)
         self.body = QStackedWidget()
         self.empty = EmptyState()
@@ -2735,10 +2923,18 @@ class ChatView(QWidget):
         show = conn == "offline"
         self.banner.setText(ui(self.lang, "chat_offline"))
         target = 24 if show else 0
-        start = self.banner.maximumHeight()
-        if start != target:
-            motion.tween(self, float(start), float(target), motion.SMALL,
-                         lambda v: self.banner.setMaximumHeight(int(round(v))))
+        if target == self._banner_target:
+            return
+        # the connection can come back while the banner is still sliding down: only the latest
+        # slide moves it (the older one runs out unheard), or the banner would stay up while online
+        self._banner_target = target
+        self._banner_slide += 1
+        slide = self._banner_slide
+
+        def move(v) -> None:
+            if slide == self._banner_slide:
+                self.banner.setMaximumHeight(int(round(v)))
+        motion.tween(self, float(self.banner.maximumHeight()), float(target), motion.SMALL, move)
 
     # ---------------------------------------------------------------- tabs
     def _tab_changed(self, index: int) -> None:
@@ -2747,9 +2943,19 @@ class ChatView(QWidget):
         self.pages.setCurrentIndex(index)
         motion.fade_in(self.pages.currentWidget(), ms=motion.SMALL, rise=0)
 
-    def open_tab(self, index: int) -> None:
+    def set_framed(self, on: bool) -> None:
+        """Inside the 0.3.0 frame (client/gui/shell.py) the sidebar names the chat's pages and
+        the window has its own buttons, so the tab bar and its "‹" go: they would say the same
+        thing twice, and the "‹" closes a side chat that no longer exists. The frame's rows call
+        `show_page`. Off (today's window): nothing changes."""
+        self.tabs.setVisible(not on)
+        self.empty.set_stack_under(EmptyState.STACK_UNDER_FRAMED if on else EmptyState.STACK_UNDER)
+
+    def show_page(self, index: int) -> None:
+        """Conversa (0), Links (1) or Histórico (2), as a click on its tab would: History is read
+        again each time it opens."""
         self.tabs.select(index, emit=False)
-        self.pages.setCurrentIndex(index)
+        self._tab_changed(index)
 
     # ---------------------------------------------------------------- links
     def set_links(self, links: list[dict]) -> None:
@@ -3052,7 +3258,7 @@ class ChatView(QWidget):
         self._after_growth()
         self._teach("chat_links")
 
-    def _teach(self, hint_id: str) -> bool:
+    def _teach(self, hint_id: str, **keys) -> bool:
         """A hint along the bottom of the conversation - only while the
         player can see it (the view shown, the Conversa tab in front). The
         last row is not covered: the list gets the strip's height at its
@@ -3061,7 +3267,9 @@ class ChatView(QWidget):
         # closed, the chat is clipped to nothing beside the home column, not hidden: ask for the region
         if self.visibleRegion().isEmpty() or self.pages.currentIndex() != 0 or self.body.currentWidget() is not self.scroll:
             return False
-        if not self.coach.show(hint_id, self.body, self.lang, ask=self.keys.get("ask", "")):
+        if getattr(self, "covered", False):   # the settings sheet is over the conversation (main_window._refresh)
+            return False
+        if not self.coach.show(hint_id, self.body, self.lang, backing=themes.page_bg(), **{"ask": self.keys.get("ask", ""), **keys}):
             return False
         strip = self.coach.strip(hint_id)
         if strip is not None:
@@ -3072,12 +3280,15 @@ class ChatView(QWidget):
         try:
             if strip.isHidden() or strip.leaving:
                 return
-            left, top, right, bottom = self._list_margins
-            self.list.setContentsMargins(left, top, right, bottom + strip.height() + hints_mod.MARGIN)
-            strip.installEventFilter(_RoomForStrip(strip, self._room_back))
+            self._room_for(strip)
+            strip.installEventFilter(_RoomForStrip(strip, self._room_back, self._room_for))
             self._after_growth()
         except RuntimeError:  # the strip already gone
             pass
+
+    def _room_for(self, strip) -> None:
+        left, top, right, bottom = self._list_margins
+        self.list.setContentsMargins(left, top, right, bottom + strip.height() + hints_mod.MARGIN)
 
     def _room_back(self) -> None:
         self.list.setContentsMargins(*self._list_margins)
@@ -3126,6 +3337,11 @@ class ChatView(QWidget):
                          lambda v: bar.setValue(int(round(v))))
         else:
             bar.setValue(bar.maximum())
+
+    def _ask_room(self) -> None:
+        """Over a theme's background the question box sits a little higher: room for the halo under it (backdrop.py)."""
+        from client.gui.backdrop import ASK_LIFT
+        self._talk_col.setContentsMargins(SIDE - SHADOW_PAD, 0, SIDE - SHADOW_PAD, 8 + (ASK_LIFT if card_shadow() else 0))
 
     def _range_changed(self, _lo: int, hi: int) -> None:
         if self._follow:

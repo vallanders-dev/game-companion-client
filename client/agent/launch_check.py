@@ -30,7 +30,6 @@ import os
 import platform
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +37,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from client import unelevated
 from client.agent import pc_read
 from client.agent.journal import Refused
 from client.agent.pc_base import _game_env, _spawn, close_game, log_since
@@ -334,7 +334,7 @@ def _classic_launcher() -> Path | None:
     return None
 
 
-def open_launcher(popen=subprocess.Popen) -> bool:
+def open_launcher(popen=unelevated.popen) -> bool:
     """After a repair that passed: the official launcher opens for the gamer, on the profile they used last
     (owner, 2026-12-18: "reopen it for the player"). Not the game itself: the launcher has no command to play
     a profile, and Ombri never touches the gamer's account (impossible.md). False off Windows or with no launcher."""
@@ -414,7 +414,8 @@ def launch_check(game_dir: str | Path, version_id: str | None = None, *, announc
         except (OSError, ValueError, IndexError, Refused):
             return result("files_missing")  # the ones that landed are in the journal: undone with the rest
     natives = Path(tempfile.mkdtemp(prefix="ombri-natives-")).resolve()
-    assert Path(tempfile.gettempdir()).resolve() in natives.parents, natives
+    if Path(tempfile.gettempdir()).resolve() not in natives.parents:
+        raise Refused("natives")  # not under the temp folder: never filled, never deleted (a check `python -O` keeps)
     try:
         try:
             argv = build_command(root, ldir, version_id, natives, java_path)
